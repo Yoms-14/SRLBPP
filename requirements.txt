@@ -1,6 +1,0 @@
-opencv-python>=4.8.0
-mediapipe>=0.10.0
-deepface>=0.0.79
-chromadb>=0.4.0
-customtkinter>=5.2.0
-pillow>=10.0.0
