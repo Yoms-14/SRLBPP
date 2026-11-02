@@ -119,3 +119,4 @@ class RegisterView(ctk.CTkFrame):
             else:
                 current_text = self.angle_labels[angle_key].cget("text").replace("✅", "⏳")
                 self.angle_labels[angle_key].configure(text=current_text, text_color="gray")
+                

@@ -1,5 +1,8 @@
 import customtkinter as ctk
-from gui.views.register_view import RegisterView  # <-- Importar la nueva vista
+from gui.views.register_view import RegisterView
+from gui.views.access_view import AccessView
+from gui.views.project_view import ProjectView  # <-- Nueva vista
+from gui.views.admin_view import AdminView      # <-- Nueva vista
 
 ctk.set_appearance_mode("Dark")
 ctk.set_default_color_theme("blue")
@@ -9,25 +12,31 @@ class MainApp(ctk.CTk):
         super().__init__()
 
         self.title("Sistema de Control de Acceso - Laboratorio")
-        self.geometry("1000x650")
-        self.minsize(900, 550)
+        self.geometry("1100x650")
+        self.minsize(950, 550)
 
         self.grid_columnconfigure(1, weight=1)
         self.grid_rowconfigure(0, weight=1)
 
-        # Panel Lateral
-        self.sidebar_frame = ctk.CTkFrame(self, width=200, corner_radius=0)
+        # --- PANEL LATERAL CON 4 BOTONES ---
+        self.sidebar_frame = ctk.CTkFrame(self, width=220, corner_radius=0)
         self.sidebar_frame.grid(row=0, column=0, sticky="nsew")
-        self.sidebar_frame.grid_rowconfigure(4, weight=1)
+        self.sidebar_frame.grid_rowconfigure(5, weight=1)
 
         self.logo_label = ctk.CTkLabel(self.sidebar_frame, text="LAB CONTROL", font=ctk.CTkFont(size=20, weight="bold"))
-        self.logo_label.grid(row=0, column=0, padx=20, pady=(20, 10))
+        self.logo_label.grid(row=0, column=0, padx=20, pady=(20, 15))
 
-        self.btn_access = ctk.CTkButton(self.sidebar_frame, text="Checador / Acceso", command=self.show_access_view)
-        self.btn_access.grid(row=1, column=0, padx=20, pady=10)
+        self.btn_access = ctk.CTkButton(self.sidebar_frame, text="🕒 Checador / Acceso", command=self.show_access_view)
+        self.btn_access.grid(row=1, column=0, padx=20, pady=8)
 
-        self.btn_register = ctk.CTkButton(self.sidebar_frame, text="Registrar Usuario", command=self.show_register_view)
-        self.btn_register.grid(row=2, column=0, padx=20, pady=10)
+        self.btn_register = ctk.CTkButton(self.sidebar_frame, text="👤 Registrar Usuario", command=self.show_register_view)
+        self.btn_register.grid(row=2, column=0, padx=20, pady=8)
+
+        self.btn_projects = ctk.CTkButton(self.sidebar_frame, text="📂 Agregar Proyecto", command=self.show_project_view)
+        self.btn_projects.grid(row=3, column=0, padx=20, pady=8)
+
+        self.btn_admin = ctk.CTkButton(self.sidebar_frame, text="📊 Panel Admin / Tiempos", command=self.show_admin_view, fg_color="#B91C1C", hover_color="#991B1B")
+        self.btn_admin.grid(row=4, column=0, padx=20, pady=8)
 
         # Área Principal
         self.main_content = ctk.CTkFrame(self, corner_radius=10)
@@ -35,7 +44,8 @@ class MainApp(ctk.CTk):
         self.main_content.grid_columnconfigure(0, weight=1)
         self.main_content.grid_rowconfigure(0, weight=1)
 
-        self.show_register_view()
+        # Vista inicial por defecto
+        self.show_access_view()
 
     def clear_main_content(self):
         for widget in self.main_content.winfo_children():
@@ -43,14 +53,19 @@ class MainApp(ctk.CTk):
 
     def show_access_view(self):
         self.clear_main_content()
-        lbl = ctk.CTkLabel(self.main_content, text="[ Vista de Checador Facial / Entrada y Salida ]", font=ctk.CTkFont(size=18))
-        lbl.pack(expand=True)
+        AccessView(self.main_content, controller=self).pack(fill="both", expand=True)
 
     def show_register_view(self):
         self.clear_main_content()
-        # Cargar la vista de registro integrada
-        register_frame = RegisterView(self.main_content, controller=self)
-        register_frame.pack(fill="both", expand=True)
+        RegisterView(self.main_content, controller=self).pack(fill="both", expand=True)
+
+    def show_project_view(self):
+        self.clear_main_content()
+        ProjectView(self.main_content, controller=self).pack(fill="both", expand=True)
+
+    def show_admin_view(self):
+        self.clear_main_content()
+        AdminView(self.main_content, controller=self).pack(fill="both", expand=True)
 
 if __name__ == "__main__":
     app = MainApp()
