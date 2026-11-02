@@ -12,4 +12,5 @@
             "password": "admin"
         }
     ]
+    "python-envs.defaultEnvManager": "ms-python.python:system"
 }
