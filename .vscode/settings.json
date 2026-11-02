@@ -1,3 +1,16 @@
 {
+    "sqltools.connections": [
+        {
+            "ssh": "Disabled",
+            "previewLimit": 50,
+            "server": "localhost",
+            "port": 5432,
+            "driver": "PostgreSQL",
+            "name": "Finanzas",
+            "database": "finanzas",
+            "username": "postgres",
+            "password": "admin"
+        }
+    ]
     "python-envs.defaultEnvManager": "ms-python.python:system"
 }
