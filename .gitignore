@@ -1,0 +1,22 @@
+# Entorno virtual de Python
+venv/
+.venv/
+env/
+
+# Archivos de caché compilados de Python
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Bases de datos locales (SQLite y ChromaDB)
+*.db
+*.sqlite
+*.sqlite3
+chroma_storage/
+data/
+
+# Archivos del sistema operativo Windows y editores
+Thumbs.db
+Desktop.ini
+.vscode/
+.idea/
