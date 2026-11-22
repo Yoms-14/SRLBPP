@@ -303,6 +303,7 @@ class VectorDatabase:
         self._collection_name = collection_name
         self._lock = threading.RLock()
         self._dimension: int | None = None
+        self._cerrada = False
 
         try:
             self._path.mkdir(parents=True, exist_ok=True)
@@ -549,6 +550,27 @@ class VectorDatabase:
             resultado = self._collection.get(include=["metadatas"])
         return {m["id_usuario"] for m in (resultado.get("metadatas") or []) if m}
 
+    # -- Ciclo de vida ------------------------------------------------------
+    def close(self) -> None:
+        """Libera los archivos abiertos de ChromaDB. Es idempotente.
+
+        ChromaDB persiste en cada escritura, así que no hace falta para no perder datos.
+        Sirve para soltar los archivos al cerrar la aplicación o en las pruebas: en
+        Windows, mientras estén abiertos impiden borrar o mover la carpeta. Después de
+        llamarlo, esta instancia ya no debe usarse (se puede crear otra sobre la misma ruta).
+        """
+        with self._lock:
+            if self._cerrada:
+                return
+            self._cerrada = True
+            cerrar = getattr(self._client, "close", None)  # disponible en ChromaDB 1.x
+            if callable(cerrar):
+                try:
+                    cerrar()
+                except Exception as exc:  # noqa: BLE001 - cerrar nunca debe romper el apagado.
+                    logger.warning("No se pudo cerrar limpiamente ChromaDB: %s", exc)
+        logger.info("Cliente de ChromaDB cerrado (%s).", self._path)
+
 
 # ---------------------------------------------------------------------------
 # Instancia compartida (singleton seguro entre hilos)
@@ -579,7 +601,9 @@ def get_vector_database(persist_path: str | Path | None = None) -> VectorDatabas
 
 
 def reset_default_vector_database() -> None:
-    """Descarta la instancia compartida (pruebas). ChromaDB persiste en cada escritura."""
+    """Cierra y descarta la instancia compartida (pruebas o cierre de la aplicación)."""
     global _default_vdb
     with _default_lock:
+        if _default_vdb is not None:
+            _default_vdb.close()
         _default_vdb = None
