@@ -8,8 +8,10 @@ __pycache__/
 *.py[cod]
 *$py.class
 
-# Bases de datos locales (SQLite y ChromaDB)
+# Bases de datos locales (SQLite y ChromaDB) y archivos WAL
 *.db
+*.db-wal
+*.db-shm
 *.sqlite
 *.sqlite3
 chroma_storage/
