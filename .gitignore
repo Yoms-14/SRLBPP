@@ -1,43 +1,6 @@
-# Entorno virtual de Python
-
-venv/
+﻿venv/
 .venv/
-# Entornos virtuales
-venv/
-.venv/
-env/
-
-# Archivos de caché compilados de Python
-# Caché de Python
 __pycache__/
-*.py[cod]
-*$py.class
-
-# Bases de datos locales (SQLite y ChromaDB) y archivos WAL
-*.db
-*.db-wal
-*.db-shm
-*.sqlite
-*.sqlite3
-chroma_storage/
+*.pyc
 data/
-
-# Archivos del sistema operativo Windows y editores
-Thumbs.db
-Desktop.ini
-.vscode/
-.idea/
-# Base de datos vectorial y local (para que cada dev tenga su BD de prueba)
-*.db
-*.sqlite3
-chroma_db/
-faiss_index/
-
-# Archivos de configuración local e IDEs
-.env
-.vscode/
-.idea/
-
-# Archivos del sistema
-Thumbs.db
-Desktop.ini
+.deepface/

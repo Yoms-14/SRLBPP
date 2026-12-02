@@ -2,24 +2,6 @@
 models.py
 =========
 Definición del modelo relacional del Módulo 2 (Bases de Datos).
-
-Contiene:
-    * Enums públicos (``RolUsuario``, ``TipoAcceso``) importables por los
-      módulos del Dev 1 y Dev 3 (por ejemplo, para llenar el ComboBox de roles).
-    * Tablas SQLAlchemy ``Usuario`` y ``Log``.
-    * ``Base``: clase declarativa que usa ``relational_db.py`` para crear las tablas.
-
-Decisiones de diseño:
-    * El ``id`` de ``Usuario`` es un UUID v4 (cadena de 36 caracteres) generado en
-      Python. Ese mismo valor se usa como identificador en ChromaDB, de modo que
-      ambas bases de datos quedan vinculadas de forma inequívoca.
-    * Los Enums se guardan en SQLite con su **valor legible** (p. ej.
-      "Prestador de servicio"), no con el nombre del miembro, y sin ENUM nativo
-      (SQLite no lo soporta), por lo que se almacenan como VARCHAR.
-    * ``fecha_hora`` usa la hora **local** del equipo (naive), porque el sistema
-      corre en una sola máquina Windows 11 y la interfaz muestra la hora local.
-
-Compatible con SQLAlchemy 2.0+ y Python 3.11+.
 """
 
 import enum
@@ -40,33 +22,20 @@ __all__ = [
     "Base",
     "RolUsuario",
     "TipoAcceso",
+    "Proyecto",
     "Usuario",
     "Log",
     "generar_uuid",
 ]
 
 
-# ---------------------------------------------------------------------------
-# Utilidades
-# ---------------------------------------------------------------------------
 def generar_uuid() -> str:
-    """Genera un identificador UUID v4 como cadena (36 caracteres).
-
-    Returns:
-        str: UUID v4 en formato ``xxxxxxxx-xxxx-4xxx-xxxx-xxxxxxxxxxxx``.
-    """
+    """Genera un identificador UUID v4 como cadena (36 caracteres)."""
     return str(uuid.uuid4())
 
 
-# ---------------------------------------------------------------------------
-# Enums públicos
-# ---------------------------------------------------------------------------
 class RolUsuario(str, enum.Enum):
-    """Roles que puede tener un usuario del laboratorio.
-
-    Hereda de ``str`` para que sea serializable y comparable directamente
-    con cadenas (``RolUsuario.ALUMNO == "Alumno"`` -> ``True``).
-    """
+    """Roles que puede tener un usuario del laboratorio."""
 
     BECARIO = "Becario"
     PRACTICANTE = "Practicante"
@@ -81,19 +50,7 @@ class RolUsuario(str, enum.Enum):
 
     @classmethod
     def desde_texto(cls, texto: str) -> "RolUsuario":
-        """Convierte un texto (p. ej. el de un ComboBox) a ``RolUsuario``.
-
-        La comparación ignora mayúsculas/minúsculas y espacios en los extremos.
-
-        Args:
-            texto: Valor legible del rol, como "Alumno" o "prestador de servicio".
-
-        Returns:
-            RolUsuario: Miembro del Enum correspondiente.
-
-        Raises:
-            ValueError: Si el texto no corresponde a ningún rol válido.
-        """
+        """Convierte un texto (p. ej. el de un ComboBox) a ``RolUsuario``."""
         if not isinstance(texto, str):
             raise ValueError(
                 f"El rol debe ser texto, se recibió {type(texto).__name__}."
@@ -120,17 +77,7 @@ class TipoAcceso(str, enum.Enum):
 
     @classmethod
     def desde_texto(cls, texto: str) -> "TipoAcceso":
-        """Convierte un texto ("Entrada"/"Salida") a ``TipoAcceso``.
-
-        Args:
-            texto: Valor legible del tipo de acceso.
-
-        Returns:
-            TipoAcceso: Miembro del Enum correspondiente.
-
-        Raises:
-            ValueError: Si el texto no corresponde a un tipo válido.
-        """
+        """Convierte un texto ("Entrada"/"Salida") a ``TipoAcceso``."""
         if not isinstance(texto, str):
             raise ValueError(
                 f"El tipo de acceso debe ser texto, se recibió {type(texto).__name__}."
@@ -150,25 +97,42 @@ def _valores_enum(enum_cls: type[enum.Enum]) -> list[str]:
     return [miembro.value for miembro in enum_cls]
 
 
-# ---------------------------------------------------------------------------
-# Base declarativa
-# ---------------------------------------------------------------------------
 class Base(DeclarativeBase):
     """Clase base declarativa de todas las tablas del módulo."""
 
 
-# ---------------------------------------------------------------------------
-# Tablas
-# ---------------------------------------------------------------------------
-class Usuario(Base):
-    """Usuario registrado en el laboratorio.
+class Proyecto(Base):
+    """Proyecto del laboratorio al que pueden asignarse los usuarios."""
 
-    Attributes:
-        id: UUID v4 (PK). También es el identificador en ChromaDB.
-        nombre_completo: Nombre completo del usuario.
-        rol: Rol dentro del laboratorio (``RolUsuario``).
-        logs: Registros de acceso asociados al usuario.
-    """
+    __tablename__ = "proyectos"
+
+    id: Mapped[str] = mapped_column(
+        String(36), primary_key=True, default=generar_uuid
+    )
+    nombre: Mapped[str] = mapped_column(String(150), nullable=False, unique=True)
+
+    usuarios: Mapped[list["Usuario"]] = relationship(back_populates="proyecto")
+
+    @validates("nombre")
+    def _validar_nombre(self, _clave: str, valor: Any) -> str:
+        if not isinstance(valor, str):
+            raise ValueError("El nombre del proyecto debe ser texto.")
+        limpio = " ".join(valor.split())
+        if not limpio:
+            raise ValueError("El nombre del proyecto no puede estar vacío.")
+        if len(limpio) > 150:
+            raise ValueError("El nombre del proyecto no puede exceder 150 caracteres.")
+        return limpio
+
+    def to_dict(self) -> dict[str, str]:
+        return {
+            "id": self.id,
+            "nombre": self.nombre,
+        }
+
+
+class Usuario(Base):
+    """Usuario registrado en el laboratorio."""
 
     __tablename__ = "usuarios"
 
@@ -186,6 +150,13 @@ class Usuario(Base):
         ),
         nullable=False,
     )
+    id_proyecto: Mapped[Optional[str]] = mapped_column(
+        String(36),
+        ForeignKey("proyectos.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+
+    proyecto: Mapped[Optional["Proyecto"]] = relationship(back_populates="usuarios")
 
     logs: Mapped[list["Log"]] = relationship(
         back_populates="usuario",
@@ -193,10 +164,8 @@ class Usuario(Base):
         passive_deletes=True,
     )
 
-    # -- Validaciones a nivel de modelo -------------------------------------
     @validates("nombre_completo")
     def _validar_nombre(self, _clave: str, valor: Any) -> str:
-        """Normaliza espacios y rechaza nombres vacíos o de tipo incorrecto."""
         if not isinstance(valor, str):
             raise ValueError("El nombre completo debe ser texto.")
         limpio = " ".join(valor.split())
@@ -208,18 +177,18 @@ class Usuario(Base):
 
     @validates("rol")
     def _validar_rol(self, _clave: str, valor: Any) -> RolUsuario:
-        """Acepta ``RolUsuario`` o su texto legible (p. ej. el del ComboBox)."""
         if isinstance(valor, RolUsuario):
             return valor
         return RolUsuario.desde_texto(valor)
 
-    # -- Utilidades ---------------------------------------------------------
-    def to_dict(self) -> dict[str, str]:
+    def to_dict(self) -> dict[str, Any]:
         """Representación simple, serializable y segura para la capa de GUI."""
         return {
             "id": self.id,
             "nombre_completo": self.nombre_completo,
             "rol": self.rol.value,
+            "id_proyecto": self.id_proyecto,
+            "proyecto": self.proyecto.nombre if self.proyecto else "Sin asignar",
         }
 
     def __repr__(self) -> str:
@@ -230,21 +199,11 @@ class Usuario(Base):
 
 
 class Log(Base):
-    """Registro de entrada o salida de un usuario del laboratorio.
-
-    Attributes:
-        id_registro: Entero autoincremental (PK).
-        id_usuario: UUID del usuario (FK a ``usuarios.id``).
-        tipo: Entrada o Salida (``TipoAcceso``).
-        fecha_hora: Momento del registro (hora local).
-        usuario: Objeto ``Usuario`` asociado.
-    """
+    """Registro de entrada o salida de un usuario del laboratorio."""
 
     __tablename__ = "logs"
     __table_args__ = (
-        # Acelera la consulta de la "vista diaria" del laboratorio.
         Index("ix_logs_fecha_hora", "fecha_hora"),
-        # Acelera el historial de un usuario ordenado por fecha.
         Index("ix_logs_usuario_fecha", "id_usuario", "fecha_hora"),
     )
 
@@ -272,15 +231,12 @@ class Log(Base):
 
     usuario: Mapped[Optional["Usuario"]] = relationship(back_populates="logs")
 
-    # -- Validaciones a nivel de modelo -------------------------------------
     @validates("tipo")
     def _validar_tipo(self, _clave: str, valor: Any) -> TipoAcceso:
-        """Acepta ``TipoAcceso`` o su texto legible ("Entrada"/"Salida")."""
         if isinstance(valor, TipoAcceso):
             return valor
         return TipoAcceso.desde_texto(valor)
 
-    # -- Utilidades ---------------------------------------------------------
     def to_dict(self) -> dict[str, Any]:
         """Representación simple y serializable del registro."""
         return {
