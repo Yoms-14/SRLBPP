@@ -13,14 +13,24 @@ class AccessView(ctk.CTkFrame):
     def __init__(self, parent, controller=None):
         super().__init__(parent, corner_radius=10)
         self.controller = controller
+        self._destroyed = False
 
         self.camera = CameraCapture()
-        self.validator = FacePoseValidator(min_confidence=0.70)
-        self.extractor = BiometricExtractor(model_name="Facenet512")
+        self.validator = (
+            controller.validator
+            if controller is not None and hasattr(controller, "validator")
+            else FacePoseValidator(min_confidence=0.75)
+        )
+        self.extractor = (
+            controller.extractor
+            if controller is not None and hasattr(controller, "extractor")
+            else BiometricExtractor(cosine_threshold=0.40)
+        )
 
         self.after_id = None
         self.is_processing = False
         self.latest_frame = None
+        self.latest_bbox = None
         self.face_detected = False
 
         self.grid_columnconfigure(0, weight=3)
@@ -41,9 +51,16 @@ class AccessView(ctk.CTkFrame):
         cam_controls = ctk.CTkFrame(top_bar, fg_color="transparent")
         cam_controls.pack(side="right")
 
-        ctk.CTkLabel(cam_controls, text="Cámara / URL:", font=ctk.CTkFont(size=12)).pack(side="left", padx=(0, 5))
+        ctk.CTkLabel(cam_controls, text="Cámara / URL:", font=ctk.CTkFont(size=12)).pack(
+            side="left", padx=(0, 5)
+        )
         self.entry_cam_source = ctk.CTkEntry(cam_controls, width=230)
-        self.entry_cam_source.insert(0, str(DEFAULT_CAMERA_SOURCE))
+        initial_source = (
+            controller.camera_source
+            if controller is not None and hasattr(controller, "camera_source")
+            else str(DEFAULT_CAMERA_SOURCE)
+        )
+        self.entry_cam_source.insert(0, initial_source)
         self.entry_cam_source.pack(side="left", padx=5)
 
         self.btn_connect_cam = ctk.CTkButton(
@@ -130,6 +147,8 @@ class AccessView(ctk.CTkFrame):
 
     def reconnect_camera(self):
         source = self.entry_cam_source.get().strip()
+        if self.controller is not None:
+            self.controller.camera_source = source
         self.camera.set_source(source)
         if self.camera.open():
             self.video_label.configure(text="")
@@ -142,6 +161,9 @@ class AccessView(ctk.CTkFrame):
             self.video_label.image = None
 
     def update_video_feed(self):
+        if self._destroyed:
+            return
+
         frame = self.camera.read_frame()
         if frame is not None:
             frame = cv2.flip(frame, 1)
@@ -149,18 +171,25 @@ class AccessView(ctk.CTkFrame):
             display_frame = frame.copy()
 
             result = self.validator.validate(frame)
-            self.face_detected = result.bbox is not None
+            self.face_detected = result.face_bbox is not None and result.is_valid
+            self.latest_bbox = result.face_bbox
 
-            if result.bbox:
-                x, y, w, h = result.bbox
-                cv2.rectangle(display_frame, (x, y), (x + w, y + h), (0, 255, 0), 2)
+            if result.face_bbox is not None:
+                x, y, w, h = result.face_bbox
+                color = (0, 255, 0) if result.is_valid else (0, 165, 255)
+                label_txt = (
+                    f"Rostro listo ({result.pose_name})"
+                    if result.is_valid
+                    else f"Ajusta posicion ({result.pose_name})"
+                )
+                cv2.rectangle(display_frame, (x, y), (x + w, y + h), color, 2)
                 cv2.putText(
                     display_frame,
-                    "Rostro detectado",
+                    label_txt,
                     (x, max(20, y - 10)),
                     cv2.FONT_HERSHEY_SIMPLEX,
                     0.6,
-                    (0, 255, 0),
+                    color,
                     2,
                 )
 
@@ -177,9 +206,9 @@ class AccessView(ctk.CTkFrame):
         if self.is_processing:
             return
 
-        if self.latest_frame is None or not self.face_detected:
+        if self.latest_frame is None or self.latest_bbox is None or not self.face_detected:
             self.lbl_feedback.configure(
-                text="⚠️ No se detecta ningún rostro frente a la cámara.",
+                text="⚠️ No se detecta un rostro válido frente a la cámara. Acércate y céntrate.",
                 text_color="orange",
             )
             return
@@ -192,26 +221,31 @@ class AccessView(ctk.CTkFrame):
         )
 
         frame_snapshot = self.latest_frame.copy()
+        bbox_snapshot = self.latest_bbox
         threading.Thread(
             target=self._worker_verify_and_log,
-            args=(frame_snapshot, tipo_acceso),
+            args=(frame_snapshot, bbox_snapshot, tipo_acceso),
             daemon=True,
         ).start()
 
-    def _worker_verify_and_log(self, frame_bgr, tipo_acceso: TipoAcceso):
-        embedding = self.extractor.extract_embedding(frame_bgr)
+    def _worker_verify_and_log(self, frame_bgr, face_bbox, tipo_acceso: TipoAcceso):
+        embedding = self.extractor.extract_embedding(frame_bgr, face_bbox=face_bbox)
         if embedding is None:
-            self.after(
-                0,
-                self._on_access_result,
-                {"ok": False, "mensaje": "No se pudo procesar el rostro. Intenta de nuevo."},
-            )
+            if not self._destroyed:
+                self.after(
+                    0,
+                    self._on_access_result,
+                    {"ok": False, "mensaje": "No se pudo procesar el rostro. Intenta de nuevo."},
+                )
             return
 
         resultado = registrar_acceso(embedding=embedding, tipo_acceso=tipo_acceso)
-        self.after(0, self._on_access_result, resultado)
+        if not self._destroyed:
+            self.after(0, self._on_access_result, resultado)
 
     def _on_access_result(self, resultado: dict):
+        if self._destroyed:
+            return
         self.is_processing = False
         self.btn_entrada.configure(state="normal")
         self.btn_salida.configure(state="normal")
@@ -254,6 +288,7 @@ class AccessView(ctk.CTkFrame):
             ).pack(anchor="w", padx=10, pady=(0, 6))
 
     def destroy(self):
+        self._destroyed = True
         if self.after_id:
             self.after_cancel(self.after_id)
         self.camera.release()

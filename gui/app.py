@@ -1,5 +1,8 @@
 import customtkinter as ctk
 from database_module import verificar_consistencia, reset_servicio
+from src.vision.camera import DEFAULT_CAMERA_SOURCE
+from src.vision.pose_validator import FacePoseValidator
+from src.vision.biometric_extractor import BiometricExtractor
 from gui.views.register_view import RegisterView
 from gui.views.access_view import AccessView
 from gui.views.project_view import ProjectView
@@ -19,6 +22,11 @@ class MainApp(ctk.CTk):
 
         # Auditoría inicial de SQLite <-> ChromaDB al arrancar
         verificar_consistencia(reparar=True)
+
+        # Recursos compartidos de Visión y Biometría (se cargan una sola vez)
+        self.camera_source = str(DEFAULT_CAMERA_SOURCE)
+        self.validator = FacePoseValidator(min_confidence=0.75)
+        self.extractor = BiometricExtractor(cosine_threshold=0.40)
 
         self.grid_columnconfigure(1, weight=1)
         self.grid_rowconfigure(0, weight=1)
