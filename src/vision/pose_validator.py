@@ -25,11 +25,6 @@ class FacePoseResult:
     confidence: float = 0.0
     face_bbox: Optional[Tuple[int, int, int, int]] = None  # (x, y, w, h)
 
-    @property
-    def bbox(self) -> Optional[Tuple[int, int, int, int]]:
-        """Alias de compatibilidad para código que consulta .bbox."""
-        return self.face_bbox
-
 
 class FacePoseValidator:
     def __init__(self, min_confidence: float = 0.75):
@@ -69,17 +64,15 @@ class FacePoseValidator:
 
         # 1. Verificar centrado horizontal en la cámara
         offset_x = abs((x1 + bbox[2] / 2.0) - (w / 2.0)) / w
-        if offset_x > 0.25:
+        if offset_x > 0.22:
             return FacePoseResult(
                 is_valid=False, pose_name="fuera_de_centro", confidence=score, face_bbox=bbox
             )
 
-        # 2. Clasificar orientación (5 poses) usando los 5 landmarks de YuNet:
-        # ojo derecho (4,5), ojo izquierdo (6,7), nariz (8,9), boca der (10,11), boca izq (12,13)
-        re_x, re_y = float(face[4]), float(face[5])
-        le_x, le_y = float(face[6]), float(face[7])
-        nose_x, nose_y = float(face[8]), float(face[9])
-        rm_y, lm_y = float(face[11]), float(face[13])
+        # 2. Clasificar orientación (3 poses: frente, izquierda, derecha) usando YuNet
+        re_x = float(face[4])
+        le_x = float(face[6])
+        nose_x = float(face[8])
 
         eye_dist = abs(le_x - re_x)
         if eye_dist < 1e-5:
@@ -88,26 +81,14 @@ class FacePoseValidator:
             )
 
         eyes_center_x = (re_x + le_x) / 2.0
-        eyes_center_y = (re_y + le_y) / 2.0
-        mouth_center_y = (rm_y + lm_y) / 2.0
-        vertical_span = mouth_center_y - eyes_center_y
 
         # Yaw con signo (en imagen espejada: negativo = izquierda, positivo = derecha)
         signed_yaw = (nose_x - eyes_center_x) / eye_dist
-
-        # Pitch vertical (nariz más cerca de los ojos = arriba, más cerca de la boca = abajo)
-        pitch_ratio = (
-            (nose_y - eyes_center_y) / vertical_span if vertical_span > 1e-5 else 0.5
-        )
 
         if signed_yaw < -0.22:
             pose_name = "izquierda"
         elif signed_yaw > 0.22:
             pose_name = "derecha"
-        elif pitch_ratio < 0.42:
-            pose_name = "arriba"
-        elif pitch_ratio > 0.64:
-            pose_name = "abajo"
         else:
             pose_name = "frente"
 

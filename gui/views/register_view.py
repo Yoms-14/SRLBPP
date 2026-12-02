@@ -44,8 +44,6 @@ class RegisterView(ctk.CTkFrame):
             (PoseFacial.FRENTE, "1. Frente (mira al centro)"),
             (PoseFacial.IZQUIERDA, "2. Izquierda (gira rostro a la izq.)"),
             (PoseFacial.DERECHA, "3. Derecha (gira rostro a la der.)"),
-            (PoseFacial.ARRIBA, "4. Arriba (levanta un poco el rostro)"),
-            (PoseFacial.ABAJO, "5. Abajo (baja un poco el rostro)"),
         ]
 
         self.grid_columnconfigure(0, weight=1)
@@ -120,7 +118,7 @@ class RegisterView(ctk.CTkFrame):
         self.combo_project.set("Sin asignar")
         self.combo_project.pack(anchor="w", padx=20, pady=(0, 10))
 
-        # --- ESTADO DE CAPTURA DE LOS 5 ÁNGULOS ---
+        # --- ESTADO DE CAPTURA DE LOS 3 ÁNGULOS ---
         self.lbl_angles = ctk.CTkLabel(
             self.form_frame,
             text="Progreso de Captura Facial:",

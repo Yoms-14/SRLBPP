@@ -19,7 +19,7 @@ def _ensure_sface_model() -> str:
 
 
 class BiometricExtractor:
-    def __init__(self, cosine_threshold: float = 0.40):
+    def __init__(self, cosine_threshold: float = 0.66):
         model_path = _ensure_sface_model()
         self.recognizer = cv2.FaceRecognizerSF.create(model=model_path, config="")
         # Umbral oficial de OpenCV SFace: >= 0.363 es la misma persona (0.40 es más seguro)
