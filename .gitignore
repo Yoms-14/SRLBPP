@@ -1,6 +1,7 @@
-﻿venv/
+
+venv/
 .venv/
+
+models/
+venv/
 __pycache__/
-*.pyc
-data/
-.deepface/
