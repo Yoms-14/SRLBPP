@@ -1,59 +1,7 @@
 """
 service.py
 ==========
-API de lógica de negocio del Módulo 2: une SQLite (relacional) y ChromaDB (vectorial)
-y es el **único punto de entrada** que deben usar el Dev 1 y el Dev 3.
-
-Funciones públicas (a nivel de módulo)::
-
-    registrar_nuevo_usuario(nombre, rol, embeddings) -> dict
-    registrar_acceso(embedding, tipo_acceso)         -> dict
-    obtener_registros_del_dia(fecha=None)            -> dict
-    eliminar_usuario(id_usuario)                     -> dict
-    verificar_consistencia(reparar=False)            -> dict
-
-Contrato de respuesta (pensado para la GUI)
--------------------------------------------
-Ninguna función pública lanza excepciones: siempre devuelven un diccionario con las
-claves ``ok`` (bool), ``codigo`` (str estable para decidir qué mostrar) y ``mensaje``
-(texto listo para mostrar al usuario). Las respuestas de error añaden ``detalle``
-(texto técnico, sólo para depuración/log; no es para mostrar al usuario).
-
-    Código                  ok     Cuándo
-    ----------------------  -----  ---------------------------------------------------
-    USUARIO_REGISTRADO      True   Usuario y sus 5 embeddings guardados.
-    ACCESO_REGISTRADO       True   Entrada/Salida guardada en la bitácora.
-    USUARIO_ELIMINADO       True   Usuario, logs y vectores eliminados.
-    REGISTROS_OBTENIDOS     True   Bitácora de un día (la lista puede venir vacía).
-    CONSISTENCIA_VERIFICADA True   Resultado de ``verificar_consistencia``.
-    DATOS_INVALIDOS         False  Nombre/rol/tipo/embeddings inválidos (no se escribió nada).
-    ROSTRO_DESCONOCIDO      False  La mejor coincidencia no alcanzó el umbral.
-    USUARIO_NO_ENCONTRADO   False  El UUID no existe en la base relacional.
-    INCONSISTENCIA_DATOS    False  Hay vectores de un usuario que no existe en SQLite.
-    ERROR_BASE_RELACIONAL   False  Falló SQLite.
-    ERROR_BASE_VECTORIAL    False  Falló ChromaDB (incluye dimensión de embedding incorrecta).
-    ERROR_INICIALIZACION    False  No se pudieron abrir las bases de datos.
-    ERROR_INTERNO           False  Error inesperado (queda registrado con traceback en el log).
-
-Consistencia entre bases (no existe una transacción compartida)
----------------------------------------------------------------
-* Registro: se abre la transacción de SQLite, se hace el INSERT del usuario (sin commit),
-  se guardan los vectores en Chroma y recién entonces se hace commit. Si Chroma falla,
-  SQLite hace rollback y el usuario nunca llega a existir. Si el commit fallara después
-  de guardar en Chroma, se eliminan los vectores recién guardados (compensación).
-* Borrado: mismo patrón (DELETE en transacción abierta -> borrar vectores -> commit).
-* Si el proceso se cortara justo entre los dos pasos, puede quedar un desfase mínimo;
-  ``verificar_consistencia()`` lo detecta y ``reparar=True`` elimina vectores huérfanos.
-
-Ejemplo (Dev 3, desde un hilo secundario)::
-
-    from database_module import service
-
-    r = service.registrar_acceso(embedding, "Entrada")
-    if r["ok"]:
-        mostrar_alerta(r["mensaje"])   # "Entrada registrada: Ana Pérez - Alumno - 08:30 AM"
-    else:
-        mostrar_error(r["mensaje"])
+API de lógica de negocio del Módulo 2: une SQLite (relacional) y ChromaDB (vectorial).
 """
 
 import logging
@@ -66,9 +14,9 @@ from typing import Any
 import numpy as np
 from numpy.typing import ArrayLike
 from sqlalchemy import select
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
-from .models import Log, RolUsuario, TipoAcceso, Usuario, generar_uuid
+from .models import Log, Proyecto, RolUsuario, TipoAcceso, Usuario, generar_uuid
 from .relational_db import RelationalDatabase, RelationalDBError, get_database
 from .relational_db import reset_default_database
 from .vector_db import (
@@ -88,12 +36,15 @@ __all__ = [
     "obtener_registros_del_dia",
     "eliminar_usuario",
     "verificar_consistencia",
+    "crear_proyecto",
+    "obtener_proyectos",
+    "asignar_proyecto_usuario",
+    "obtener_reporte_tiempos",
 ]
 
 logger = logging.getLogger(__name__)
 
 EmbeddingsRegistro = Mapping[PoseFacial | str, ArrayLike] | Sequence[ArrayLike] | np.ndarray
-"""Matriz (5, D) en el orden frente, izquierda, derecha, arriba, abajo; o dict {pose: vector}."""
 
 _MSG_ERROR_RELACIONAL = (
     "Ocurrió un problema con la base de datos de usuarios. "
@@ -106,31 +57,19 @@ _MSG_ERROR_VECTORIAL = (
 _MSG_ERROR_INTERNO = "Ocurrió un error inesperado. Intenta de nuevo o contacta al administrador."
 
 
-# ---------------------------------------------------------------------------
-# Utilidades de respuesta
-# ---------------------------------------------------------------------------
 def _ok(codigo: str, mensaje: str, **datos: Any) -> dict[str, Any]:
-    """Construye una respuesta exitosa."""
     return {"ok": True, "codigo": codigo, "mensaje": mensaje, **datos}
 
 
 def _error(
     codigo: str, mensaje: str, detalle: str | None = None, **datos: Any
 ) -> dict[str, Any]:
-    """Construye una respuesta de error con las mismas claves base que las exitosas."""
     return {"ok": False, "codigo": codigo, "mensaje": mensaje, "detalle": detalle, **datos}
 
 
 def _traducir_excepcion(exc: Exception, accion: str) -> dict[str, Any]:
-    """Convierte una excepción en una respuesta de error limpia y registra la causa.
-
-    Args:
-        exc: Excepción capturada.
-        accion: Descripción breve de lo que se intentaba (para el log).
-    """
     detalle = f"{type(exc).__name__}: {exc}"
     if isinstance(exc, ValueError):
-        # Los ValueError de los módulos hijos son mensajes de validación aptos para mostrar.
         logger.info("Datos inválidos al %s: %s", accion, exc)
         return _error("DATOS_INVALIDOS", str(exc), detalle)
     if isinstance(exc, VectorDBError):
@@ -144,25 +83,15 @@ def _traducir_excepcion(exc: Exception, accion: str) -> dict[str, Any]:
 
 
 def _formatear_hora(momento: datetime) -> str:
-    """Hora en formato ``08:30 AM`` independiente del idioma/configuración regional de Windows."""
     hora12 = momento.hour % 12 or 12
     sufijo = "AM" if momento.hour < 12 else "PM"
     return f"{hora12:02d}:{momento.minute:02d} {sufijo}"
 
 
 def _resolver_fecha(fecha: date | datetime | str | None) -> date:
-    """Normaliza el parámetro ``fecha`` a un ``date``.
-
-    Args:
-        fecha: ``None`` (hoy, hora local), ``date``, ``datetime`` (se usa su día) o
-            texto ISO ``"AAAA-MM-DD"``.
-
-    Raises:
-        ValueError: Si el texto no es una fecha válida o el tipo no es soportado.
-    """
     if fecha is None:
         return datetime.now().date()
-    if isinstance(fecha, datetime):  # antes que date: datetime es subclase de date
+    if isinstance(fecha, datetime):
         return fecha.date()
     if isinstance(fecha, date):
         return fecha
@@ -178,25 +107,8 @@ def _resolver_fecha(fecha: date | datetime | str | None) -> date:
     )
 
 
-# ---------------------------------------------------------------------------
-# Servicio
-# ---------------------------------------------------------------------------
 class AsistenciaService:
-    """Lógica de negocio que coordina SQLite y ChromaDB.
-
-    Es seguro usarlo desde varios hilos. Admite inyección de dependencias para
-    pruebas; sin argumentos usa las instancias compartidas de cada base.
-
-    Args:
-        relational_db: Base relacional. ``None`` usa ``get_database()``.
-        vector_db: Base vectorial. ``None`` usa ``get_vector_database()``.
-        umbral_similitud: Umbral (0-1) para reconocer rostros. ``None`` usa el de la
-            base vectorial.
-
-    Raises:
-        RelationalDBError, VectorDBError: Si no se pueden abrir las bases de datos
-            (sólo al construir; los métodos públicos nunca lanzan).
-    """
+    """Lógica de negocio que coordina SQLite y ChromaDB."""
 
     def __init__(
         self,
@@ -212,8 +124,6 @@ class AsistenciaService:
             vector_db if vector_db is not None else get_vector_database()
         )
         self._umbral = umbral_similitud
-        # Serializa las operaciones que modifican usuarios+vectores a la vez, para que
-        # una verificación de consistencia no confunda un registro en curso con un huérfano.
         self._lock_usuarios = threading.RLock()
 
     # -- Registro de usuario ------------------------------------------------
@@ -222,27 +132,18 @@ class AsistenciaService:
         nombre: str,
         rol: RolUsuario | str,
         embeddings: EmbeddingsRegistro,
+        id_proyecto: str | None = None,
     ) -> dict[str, Any]:
-        """Registra un usuario nuevo en SQLite y sus 5 embeddings en ChromaDB.
-
-        Todo o nada: si falla cualquiera de las dos bases, no queda rastro del usuario.
-
-        Args:
-            nombre: Nombre completo (se normalizan los espacios).
-            rol: ``RolUsuario`` o su texto ("Alumno", "Prestador de servicio"...).
-            embeddings: Matriz ``(5, D)`` en el orden frente, izquierda, derecha,
-                arriba, abajo; o dict ``{pose: vector}``.
-
-        Returns:
-            dict: En éxito ``{"ok": True, "codigo": "USUARIO_REGISTRADO", "mensaje": ...,
-            "usuario": {"id", "nombre_completo", "rol"}}``. En error ver el contrato
-            en la documentación del módulo.
-        """
+        """Registra un usuario nuevo en SQLite y sus 5 embeddings en ChromaDB."""
         uid = generar_uuid()
 
-        # 1) Validación previa: nada se escribe si nombre o rol son inválidos.
         try:
-            usuario = Usuario(id=uid, nombre_completo=nombre, rol=rol)
+            usuario = Usuario(
+                id=uid,
+                nombre_completo=nombre,
+                rol=rol,
+                id_proyecto=id_proyecto or None,
+            )
         except ValueError as exc:
             return _traducir_excepcion(exc, "validar el registro de usuario")
 
@@ -250,18 +151,17 @@ class AsistenciaService:
         try:
             with self._lock_usuarios:
                 with self._rdb.session_scope() as session:
-                    # 2) INSERT dentro de una transacción abierta (todavía sin commit).
+                    if id_proyecto:
+                        proy = session.get(Proyecto, id_proyecto)
+                        if proy is None:
+                            return _error("DATOS_INVALIDOS", "El proyecto seleccionado no existe.")
                     session.add(usuario)
                     session.flush()
-                    # 3) Si Chroma falla (o los embeddings son inválidos) se lanza una
-                    #    excepción -> session_scope hace rollback y el usuario no existe.
                     self._vdb.guardar_embeddings(uid, embeddings)
                     vectores_guardados = True
                     datos_usuario = usuario.to_dict()
-                # 4) Al salir del bloque se hace commit.
-        except Exception as exc:  # noqa: BLE001 - se clasifica en _traducir_excepcion.
+        except Exception as exc:  # noqa: BLE001
             if vectores_guardados:
-                # Chroma ya tenía los vectores pero SQLite falló en el commit: compensar.
                 self._compensar_vectores(uid)
             return _traducir_excepcion(exc, "registrar un usuario nuevo")
 
@@ -280,21 +180,7 @@ class AsistenciaService:
         *,
         fecha_hora: datetime | None = None,
     ) -> dict[str, Any]:
-        """Identifica al usuario por su rostro y registra una entrada o salida.
-
-        Args:
-            embedding: Vector de la foto tomada en la entrada/salida.
-            tipo_acceso: ``TipoAcceso`` o su texto ("Entrada"/"Salida").
-            fecha_hora: Sólo para pruebas; por defecto se usa la hora local actual.
-
-        Returns:
-            dict: En éxito ``{"ok": True, "codigo": "ACCESO_REGISTRADO", "mensaje":
-            "Entrada registrada: Ana Pérez - Alumno - 08:30 AM", "usuario": {...},
-            "registro": {"id_registro", "id_usuario", "tipo", "fecha_hora", "hora"},
-            "similitud": float}``. Si el rostro no supera el umbral:
-            ``codigo == "ROSTRO_DESCONOCIDO"`` y no se escribe nada en la bitácora.
-        """
-        # 1) Validar el tipo y buscar el rostro (aún sin tocar SQLite).
+        """Identifica al usuario por su rostro y registra una entrada o salida."""
         try:
             tipo = (
                 tipo_acceso
@@ -319,7 +205,6 @@ class AsistenciaService:
                 similitud=busqueda.similitud,
             )
 
-        # 2) Registrar en la bitácora.
         respuesta: dict[str, Any] | None = None
         try:
             with self._rdb.session_scope() as session:
@@ -331,7 +216,7 @@ class AsistenciaService:
                         fecha_hora=fecha_hora or datetime.now(),
                     )
                     session.add(registro)
-                    session.flush()  # asigna id_registro dentro de la transacción
+                    session.flush()
                     hora = _formatear_hora(registro.fecha_hora)
                     respuesta = _ok(
                         "ACCESO_REGISTRADO",
@@ -345,7 +230,6 @@ class AsistenciaService:
             return _traducir_excepcion(exc, "registrar el acceso")
 
         if respuesta is None:
-            # Hay vectores en Chroma de un usuario que ya no existe en SQLite.
             logger.error(
                 "Inconsistencia: el usuario %s tiene vectores pero no existe en SQLite. "
                 "Ejecuta verificar_consistencia(reparar=True).",
@@ -360,16 +244,7 @@ class AsistenciaService:
 
     # -- Eliminación de usuario ---------------------------------------------
     def eliminar_usuario(self, id_usuario: str) -> dict[str, Any]:
-        """Elimina un usuario de SQLite (y sus logs) y todos sus vectores de ChromaDB.
-
-        Args:
-            id_usuario: UUID del usuario.
-
-        Returns:
-            dict: ``USUARIO_ELIMINADO`` con ``vectores_eliminados``; o
-            ``USUARIO_NO_ENCONTRADO`` (en ese caso también se purgan vectores huérfanos
-            que pudiera haber con ese UUID).
-        """
+        """Elimina un usuario de SQLite (y sus logs) y todos sus vectores de ChromaDB."""
         try:
             uid = str(uuid.UUID(str(id_usuario).strip()))
         except ValueError:
@@ -386,9 +261,8 @@ class AsistenciaService:
                     if usuario is not None:
                         encontrado = True
                         datos_usuario = usuario.to_dict()
-                        session.delete(usuario)  # los logs se eliminan en cascada
+                        session.delete(usuario)
                         session.flush()
-                    # Chroma antes del commit: si falla, SQLite hace rollback.
                     vectores_eliminados = self._vdb.eliminar_embeddings(uid)
                     vectores_borrados = vectores_eliminados > 0
         except Exception as exc:  # noqa: BLE001
@@ -421,25 +295,7 @@ class AsistenciaService:
         *,
         mas_recientes_primero: bool = False,
     ) -> dict[str, Any]:
-        """Devuelve los accesos de un día, listos para llenar la tabla de la GUI.
-
-        Cada registro ya incluye el nombre y el rol del usuario, así que el Dev 3 no
-        necesita consultar nada más ni usar SQLAlchemy. Un día sin movimientos NO es un
-        error: devuelve ``ok=True`` con ``registros=[]``.
-
-        Args:
-            fecha: ``None`` (hoy, hora local), ``date``, ``datetime`` (se usa su día) o
-                texto ``"AAAA-MM-DD"``.
-            mas_recientes_primero: Si es ``True`` ordena del más nuevo al más antiguo;
-                por defecto es cronológico (el más antiguo primero).
-
-        Returns:
-            dict: ``{"ok": True, "codigo": "REGISTROS_OBTENIDOS", "mensaje": "3 registros
-            el 22/11/2026.", "fecha": "2026-11-22", "total": 3, "registros": [...]}`` donde
-            cada elemento es ``{"id_registro", "id_usuario", "nombre_completo", "rol",
-            "tipo", "fecha_hora" (ISO), "hora" ("08:30 AM")}``. Con una fecha inválida:
-            ``codigo == "DATOS_INVALIDOS"``.
-        """
+        """Devuelve los accesos de un día, listos para llenar la tabla de la GUI."""
         try:
             dia = _resolver_fecha(fecha)
             inicio = datetime.combine(dia, datetime.min.time())
@@ -449,7 +305,6 @@ class AsistenciaService:
                 if mas_recientes_primero
                 else (Log.fecha_hora.asc(), Log.id_registro.asc())
             )
-            # Rango [inicio, fin): aprovecha el índice de fecha_hora (no usar func.date()).
             consulta = (
                 select(
                     Log.id_registro,
@@ -496,20 +351,132 @@ class AsistenciaService:
             registros=registros,
         )
 
+    # -- Gestión de Proyectos y Reporte de Tiempos --------------------------
+    def crear_proyecto(self, nombre: str) -> dict[str, Any]:
+        """Crea un proyecto nuevo en la base de datos."""
+        try:
+            proyecto = Proyecto(nombre=nombre)
+        except ValueError as exc:
+            return _traducir_excepcion(exc, "validar proyecto")
+
+        try:
+            with self._rdb.session_scope() as session:
+                session.add(proyecto)
+                session.flush()
+                datos = proyecto.to_dict()
+        except IntegrityError:
+            return _error("DATOS_INVALIDOS", f"Ya existe un proyecto llamado '{proyecto.nombre}'.")
+        except Exception as exc:  # noqa: BLE001
+            return _traducir_excepcion(exc, "crear proyecto")
+
+        return _ok(
+            "PROYECTO_CREADO",
+            f"Proyecto '{datos['nombre']}' registrado exitosamente.",
+            proyecto=datos,
+        )
+
+    def obtener_proyectos(self) -> dict[str, Any]:
+        """Devuelve la lista de proyectos ordenados alfabéticamente."""
+        try:
+            with self._rdb.session_scope() as session:
+                filas = session.scalars(select(Proyecto).order_by(Proyecto.nombre)).all()
+                proyectos = [p.to_dict() for p in filas]
+        except Exception as exc:  # noqa: BLE001
+            return _traducir_excepcion(exc, "consultar proyectos")
+
+        return _ok("PROYECTOS_OBTENIDOS", "Proyectos obtenidos.", proyectos=proyectos)
+
+    def asignar_proyecto_usuario(self, id_usuario: str, id_proyecto: str | None) -> dict[str, Any]:
+        """Asigna o desasigna (id_proyecto=None) un proyecto a un usuario."""
+        try:
+            with self._rdb.session_scope() as session:
+                usuario = session.get(Usuario, id_usuario)
+                if usuario is None:
+                    return _error("USUARIO_NO_ENCONTRADO", "El usuario no existe.")
+                if id_proyecto:
+                    proyecto = session.get(Proyecto, id_proyecto)
+                    if proyecto is None:
+                        return _error("DATOS_INVALIDOS", "El proyecto no existe.")
+                    usuario.id_proyecto = proyecto.id
+                else:
+                    usuario.id_proyecto = None
+                session.flush()
+                datos = usuario.to_dict()
+        except Exception as exc:  # noqa: BLE001
+            return _traducir_excepcion(exc, "asignar proyecto")
+
+        return _ok("PROYECTO_ASIGNADO", "Proyecto actualizado correctamente.", usuario=datos)
+
+    def obtener_reporte_tiempos(
+        self,
+        fecha_inicio: date | datetime | str,
+        fecha_fin: date | datetime | str,
+    ) -> dict[str, Any]:
+        """Calcula el tiempo acumulado por usuario emparejando Entrada -> Salida."""
+        try:
+            d_ini = _resolver_fecha(fecha_inicio)
+            d_fin = _resolver_fecha(fecha_fin)
+            if d_fin < d_ini:
+                return _error("DATOS_INVALIDOS", "La fecha final no puede ser menor a la inicial.")
+
+            inicio_dt = datetime.combine(d_ini, datetime.min.time())
+            fin_dt = datetime.combine(d_fin + timedelta(days=1), datetime.min.time())
+
+            with self._rdb.session_scope() as session:
+                usuarios = session.scalars(select(Usuario).order_by(Usuario.nombre_completo)).all()
+                logs = session.scalars(
+                    select(Log)
+                    .where(Log.fecha_hora >= inicio_dt, Log.fecha_hora < fin_dt)
+                    .order_by(Log.id_usuario, Log.fecha_hora.asc(), Log.id_registro.asc())
+                ).all()
+
+                logs_por_usuario: dict[str, list[Log]] = {}
+                for lg in logs:
+                    logs_por_usuario.setdefault(lg.id_usuario, []).append(lg)
+
+                reporte = []
+                for u in usuarios:
+                    total_segundos = 0.0
+                    entrada_pendiente: datetime | None = None
+                    sesiones = 0
+
+                    for lg in logs_por_usuario.get(u.id, []):
+                        if lg.tipo == TipoAcceso.ENTRADA:
+                            entrada_pendiente = lg.fecha_hora
+                        elif lg.tipo == TipoAcceso.SALIDA and entrada_pendiente is not None:
+                            delta = (lg.fecha_hora - entrada_pendiente).total_seconds()
+                            if delta > 0:
+                                total_segundos += delta
+                                sesiones += 1
+                            entrada_pendiente = None
+
+                    minutos_totales = int(total_segundos // 60)
+                    horas = minutos_totales // 60
+                    minutos = minutos_totales % 60
+
+                    reporte.append(
+                        {
+                            "id_usuario": u.id,
+                            "nombre_completo": u.nombre_completo,
+                            "rol": u.rol.value,
+                            "proyecto": u.proyecto.nombre if u.proyecto else "Sin asignar",
+                            "sesiones_completas": sesiones,
+                            "minutos_totales": minutos_totales,
+                            "tiempo_formateado": f"{horas:02d} hrs {minutos:02d} min",
+                        }
+                    )
+        except Exception as exc:  # noqa: BLE001
+            return _traducir_excepcion(exc, "generar reporte de tiempos")
+
+        return _ok(
+            "REPORTE_GENERADO",
+            f"Reporte del {d_ini.isoformat()} al {d_fin.isoformat()}",
+            reporte=reporte,
+        )
+
     # -- Auditoría de consistencia ------------------------------------------
     def verificar_consistencia(self, *, reparar: bool = False) -> dict[str, Any]:
-        """Compara los usuarios de SQLite con los de ChromaDB.
-
-        Args:
-            reparar: Si es ``True``, elimina los vectores huérfanos (de usuarios que
-                no existen en SQLite). Los usuarios sin vectores NO se tocan: deben
-                volver a registrarse o eliminarse manualmente.
-
-        Returns:
-            dict: ``CONSISTENCIA_VERIFICADA`` con ``consistente`` (bool),
-            ``vectores_huerfanos`` (UUIDs en Chroma sin usuario), ``usuarios_sin_vectores``
-            (UUIDs en SQLite sin vectores) y ``reparados`` (cantidad de huérfanos eliminados).
-        """
+        """Compara los usuarios de SQLite con los de ChromaDB."""
         try:
             with self._lock_usuarios:
                 with self._rdb.session_scope() as session:
@@ -546,7 +513,6 @@ class AsistenciaService:
             reparados=reparados,
         )
 
-    # -- Internos -----------------------------------------------------------
     def _compensar_vectores(self, uid: str) -> None:
         """Elimina de Chroma los vectores de un usuario cuyo registro en SQLite falló."""
         try:
@@ -566,18 +532,13 @@ class AsistenciaService:
 
 
 # ---------------------------------------------------------------------------
-# Instancia compartida y funciones de módulo (API para Dev 1 y Dev 3)
+# Instancia compartida y funciones de módulo
 # ---------------------------------------------------------------------------
 _servicio_default: AsistenciaService | None = None
 _servicio_lock = threading.Lock()
 
 
 def get_servicio() -> AsistenciaService:
-    """Devuelve el servicio compartido (lo crea en la primera llamada, seguro entre hilos).
-
-    Raises:
-        RelationalDBError, VectorDBError: Si no se pueden abrir las bases de datos.
-    """
     global _servicio_default
     with _servicio_lock:
         if _servicio_default is None:
@@ -586,7 +547,6 @@ def get_servicio() -> AsistenciaService:
 
 
 def reset_servicio() -> None:
-    """Cierra y descarta el servicio y las bases compartidas (pruebas o cierre de la app)."""
     global _servicio_default
     with _servicio_lock:
         _servicio_default = None
@@ -595,7 +555,6 @@ def reset_servicio() -> None:
 
 
 def _servicio_o_fallo() -> tuple[AsistenciaService | None, dict[str, Any] | None]:
-    """Obtiene el servicio compartido o, si no se puede, una respuesta de error lista."""
     try:
         return get_servicio(), None
     except Exception as exc:  # noqa: BLE001
@@ -608,17 +567,18 @@ def _servicio_o_fallo() -> tuple[AsistenciaService | None, dict[str, Any] | None
 
 
 def registrar_nuevo_usuario(
-    nombre: str, rol: RolUsuario | str, embeddings: EmbeddingsRegistro
+    nombre: str,
+    rol: RolUsuario | str,
+    embeddings: EmbeddingsRegistro,
+    id_proyecto: str | None = None,
 ) -> dict[str, Any]:
-    """Registra un usuario nuevo con sus 5 embeddings. Ver ``AsistenciaService``."""
     servicio, fallo = _servicio_o_fallo()
     if servicio is None:
         return fallo  # type: ignore[return-value]
-    return servicio.registrar_nuevo_usuario(nombre, rol, embeddings)
+    return servicio.registrar_nuevo_usuario(nombre, rol, embeddings, id_proyecto=id_proyecto)
 
 
 def registrar_acceso(embedding: ArrayLike, tipo_acceso: TipoAcceso | str) -> dict[str, Any]:
-    """Reconoce el rostro y registra una entrada o salida. Ver ``AsistenciaService``."""
     servicio, fallo = _servicio_o_fallo()
     if servicio is None:
         return fallo  # type: ignore[return-value]
@@ -626,7 +586,6 @@ def registrar_acceso(embedding: ArrayLike, tipo_acceso: TipoAcceso | str) -> dic
 
 
 def eliminar_usuario(id_usuario: str) -> dict[str, Any]:
-    """Elimina un usuario de ambas bases. Ver ``AsistenciaService``."""
     servicio, fallo = _servicio_o_fallo()
     if servicio is None:
         return fallo  # type: ignore[return-value]
@@ -636,7 +595,6 @@ def eliminar_usuario(id_usuario: str) -> dict[str, Any]:
 def obtener_registros_del_dia(
     fecha: date | datetime | str | None = None, *, mas_recientes_primero: bool = False
 ) -> dict[str, Any]:
-    """Bitácora de un día (hoy por defecto) para la tabla de la GUI. Ver ``AsistenciaService``."""
     servicio, fallo = _servicio_o_fallo()
     if servicio is None:
         return fallo  # type: ignore[return-value]
@@ -646,8 +604,38 @@ def obtener_registros_del_dia(
 
 
 def verificar_consistencia(*, reparar: bool = False) -> dict[str, Any]:
-    """Audita que SQLite y ChromaDB estén sincronizadas. Ver ``AsistenciaService``."""
     servicio, fallo = _servicio_o_fallo()
     if servicio is None:
         return fallo  # type: ignore[return-value]
     return servicio.verificar_consistencia(reparar=reparar)
+
+
+def crear_proyecto(nombre: str) -> dict[str, Any]:
+    servicio, fallo = _servicio_o_fallo()
+    if servicio is None:
+        return fallo  # type: ignore[return-value]
+    return servicio.crear_proyecto(nombre)
+
+
+def obtener_proyectos() -> dict[str, Any]:
+    servicio, fallo = _servicio_o_fallo()
+    if servicio is None:
+        return fallo  # type: ignore[return-value]
+    return servicio.obtener_proyectos()
+
+
+def asignar_proyecto_usuario(id_usuario: str, id_proyecto: str | None) -> dict[str, Any]:
+    servicio, fallo = _servicio_o_fallo()
+    if servicio is None:
+        return fallo  # type: ignore[return-value]
+    return servicio.asignar_proyecto_usuario(id_usuario, id_proyecto)
+
+
+def obtener_reporte_tiempos(
+    fecha_inicio: date | datetime | str,
+    fecha_fin: date | datetime | str,
+) -> dict[str, Any]:
+    servicio, fallo = _servicio_o_fallo()
+    if servicio is None:
+        return fallo  # type: ignore[return-value]
+    return servicio.obtener_reporte_tiempos(fecha_inicio, fecha_fin)
