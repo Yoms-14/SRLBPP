@@ -10,6 +10,7 @@ from database_module import (
     RolUsuario,
     PoseFacial,
     obtener_proyectos,
+    obtener_usuarios,
     registrar_nuevo_usuario,
 )
 
@@ -37,7 +38,7 @@ class RegisterView(ctk.CTkFrame):
         self.is_capturing = False
         self.is_saving = False
         self.after_id = None
-        self.captured_frames = {}  # {PoseFacial: (frame_bgr, face_bbox)}
+        self.captured_frames = {}  # {PoseFacial: (frame_bgr, face_bbox, face_landmarks)}
         self.stable_frames_count = 0
 
         self.pose_sequence = [
@@ -177,11 +178,19 @@ class RegisterView(ctk.CTkFrame):
         if self.is_saving:
             return
 
-        name = self.entry_name.get().strip()
+        name = " ".join(self.entry_name.get().split())
         if not name:
             self.lbl_status.configure(
                 text="⚠️ Por favor ingrese el Nombre Completo antes de iniciar.",
                 text_color="orange",
+            )
+            return
+
+        usuarios_existentes = obtener_usuarios().get("usuarios", [])
+        if any(u["nombre_completo"].casefold() == name.casefold() for u in usuarios_existentes):
+            self.lbl_status.configure(
+                text=f"❌ El usuario '{name}' ya está registrado en el sistema.",
+                text_color="red",
             )
             return
 
@@ -236,7 +245,16 @@ class RegisterView(ctk.CTkFrame):
                     self.stable_frames_count += 1
                     progress = f" ({self.stable_frames_count}/{REQUIRED_STABLE_FRAMES})"
                     if self.stable_frames_count >= REQUIRED_STABLE_FRAMES:
-                        self.captured_frames[target_pose] = (frame.copy(), result.face_bbox)
+                        landmarks_copy = (
+                            result.face_landmarks.copy()
+                            if result.face_landmarks is not None
+                            else None
+                        )
+                        self.captured_frames[target_pose] = (
+                            frame.copy(),
+                            result.face_bbox,
+                            landmarks_copy,
+                        )
                         self.update_angle_status(target_pose, True)
                         self.stable_frames_count = 0
                 else:
@@ -293,8 +311,10 @@ class RegisterView(ctk.CTkFrame):
         self, nombre: str, rol: str, id_proyecto: str | None, frames_dict: dict
     ):
         vectores = {}
-        for pose_enum, (frame_bgr, face_bbox) in frames_dict.items():
-            emb = self.extractor.extract_embedding(frame_bgr, face_bbox=face_bbox)
+        for pose_enum, (frame_bgr, face_bbox, face_landmarks) in frames_dict.items():
+            emb = self.extractor.extract_embedding(
+                frame_bgr, face_bbox=face_bbox, face_landmarks=face_landmarks
+            )
             if emb is None:
                 if not self._destroyed:
                     self.after(

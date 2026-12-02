@@ -17,7 +17,7 @@ from datetime import date, datetime, time, timedelta
 from typing import Any
 
 from numpy.typing import ArrayLike
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 import database_module.relational_db as _rdb_mod
@@ -158,10 +158,7 @@ class ServicioAsistencia:
                             f"Ya existe un proyecto llamado '{nombre_limpio}'.",
                         )
 
-                    proyecto = Proyecto(
-                        nombre=nombre_limpio,
-                        descripcion=(descripcion or "").strip() or None,
-                    )
+                    proyecto = Proyecto(nombre=nombre_limpio)
                     session.add(proyecto)
                     session.flush()
                     return _ok(
@@ -171,6 +168,23 @@ class ServicioAsistencia:
                     )
             except Exception as exc:  # noqa: BLE001
                 return _traducir_excepcion(exc, "crear el proyecto")
+
+    def eliminar_proyecto(self, id_proyecto: str) -> dict[str, Any]:
+        with self._lock:
+            try:
+                with self._rdb.session_scope() as session:
+                    proyecto = session.get(Proyecto, id_proyecto)
+                    if proyecto is None:
+                        return _error("PROYECTO_NO_EXISTE", "El proyecto no existe.")
+                    nombre = proyecto.nombre
+                    session.delete(proyecto)
+                    session.flush()
+                    return _ok(
+                        "PROYECTO_ELIMINADO",
+                        f"Proyecto '{nombre}' eliminado correctamente.",
+                    )
+            except Exception as exc:  # noqa: BLE001
+                return _traducir_excepcion(exc, "eliminar el proyecto")
 
     def obtener_proyectos(self) -> dict[str, Any]:
         try:
@@ -196,7 +210,7 @@ class ServicioAsistencia:
         embeddings: Mapping[PoseFacial | str, ArrayLike] | Sequence[ArrayLike],
         id_proyecto: str | None = None,
     ) -> dict[str, Any]:
-        nombre_limpio = (nombre or "").strip()
+        nombre_limpio = " ".join((nombre or "").split())
         if not nombre_limpio:
             return _error("NOMBRE_VACIO", "El nombre completo es obligatorio.")
 
@@ -208,7 +222,44 @@ class ServicioAsistencia:
         nuevo_id = str(uuid.uuid4())
         with self._lock:
             try:
-                # Primero validar y guardar los vectores en ChromaDB
+                with self._rdb.session_scope() as session:
+                    # 1. Verificar que no exista un usuario con el mismo nombre
+                    usuario_mismo_nombre = session.scalars(
+                        select(Usuario).where(
+                            func.lower(Usuario.nombre_completo) == nombre_limpio.casefold()
+                        )
+                    ).first()
+                    if usuario_mismo_nombre is not None:
+                        return _error(
+                            "USUARIO_DUPLICADO",
+                            f"El usuario '{usuario_mismo_nombre.nombre_completo}' ya está registrado.",
+                        )
+
+                    # 2. Verificar que el rostro no coincida con ningún usuario existente
+                    vectores_a_verificar = (
+                        list(embeddings.values())
+                        if isinstance(embeddings, Mapping)
+                        else list(embeddings)
+                    )
+                    for vec in vectores_a_verificar:
+                        busqueda = self._vdb.buscar_vecino_mas_cercano(vec)
+                        if busqueda.reconocido and busqueda.id_usuario:
+                            duplicado = session.get(Usuario, busqueda.id_usuario)
+                            nombre_dup = (
+                                duplicado.nombre_completo
+                                if duplicado is not None
+                                else busqueda.id_usuario
+                            )
+                            return _error(
+                                "ROSTRO_DUPLICADO",
+                                f"Este rostro ya está registrado a nombre de '{nombre_dup}' "
+                                f"(similitud: {busqueda.similitud:.2f}).",
+                            )
+            except Exception as exc:  # noqa: BLE001
+                return _traducir_excepcion(exc, "verificar duplicados de usuario")
+
+            try:
+                # 3. Validar y guardar los vectores en ChromaDB
                 self._vdb.guardar_embeddings(nuevo_id, embeddings, reemplazar=True)
             except Exception as exc:  # noqa: BLE001
                 return _traducir_excepcion(exc, "guardar los vectores faciales")
@@ -561,6 +612,10 @@ def crear_proyecto(nombre: str, descripcion: str | None = None) -> dict[str, Any
 
 def agregar_proyecto(nombre: str, descripcion: str | None = None) -> dict[str, Any]:
     return crear_proyecto(nombre=nombre, descripcion=descripcion)
+
+
+def eliminar_proyecto(id_proyecto: str) -> dict[str, Any]:
+    return get_servicio().eliminar_proyecto(id_proyecto=id_proyecto)
 
 
 def obtener_proyectos() -> dict[str, Any]:

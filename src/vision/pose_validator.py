@@ -24,6 +24,7 @@ class FacePoseResult:
     pose_name: str = "no_face"
     confidence: float = 0.0
     face_bbox: Optional[Tuple[int, int, int, int]] = None  # (x, y, w, h)
+    face_landmarks: Optional[np.ndarray] = None  # Fila cruda de YuNet (15 valores)
 
 
 class FacePoseValidator:
@@ -59,14 +60,22 @@ class FacePoseValidator:
 
         if bbox[2] < 80 or bbox[3] < 80:
             return FacePoseResult(
-                is_valid=False, pose_name="muy_lejos", confidence=score, face_bbox=bbox
+                is_valid=False,
+                pose_name="muy_lejos",
+                confidence=score,
+                face_bbox=bbox,
+                face_landmarks=face,
             )
 
         # 1. Verificar centrado horizontal en la cámara
         offset_x = abs((x1 + bbox[2] / 2.0) - (w / 2.0)) / w
         if offset_x > 0.22:
             return FacePoseResult(
-                is_valid=False, pose_name="fuera_de_centro", confidence=score, face_bbox=bbox
+                is_valid=False,
+                pose_name="fuera_de_centro",
+                confidence=score,
+                face_bbox=bbox,
+                face_landmarks=face,
             )
 
         # 2. Clasificar orientación (3 poses: frente, izquierda, derecha) usando YuNet
@@ -77,7 +86,11 @@ class FacePoseValidator:
         eye_dist = abs(le_x - re_x)
         if eye_dist < 1e-5:
             return FacePoseResult(
-                is_valid=False, pose_name="no_frontal", confidence=score, face_bbox=bbox
+                is_valid=False,
+                pose_name="no_frontal",
+                confidence=score,
+                face_bbox=bbox,
+                face_landmarks=face,
             )
 
         eyes_center_x = (re_x + le_x) / 2.0
@@ -93,5 +106,9 @@ class FacePoseValidator:
             pose_name = "frente"
 
         return FacePoseResult(
-            is_valid=True, pose_name=pose_name, confidence=score, face_bbox=bbox
+            is_valid=True,
+            pose_name=pose_name,
+            confidence=score,
+            face_bbox=bbox,
+            face_landmarks=face,
         )
