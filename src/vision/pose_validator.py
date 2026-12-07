@@ -24,10 +24,11 @@ class FacePoseResult:
     pose_name: str = "no_face"
     confidence: float = 0.0
     face_bbox: Optional[Tuple[int, int, int, int]] = None  # (x, y, w, h)
+    face_landmarks: Optional[np.ndarray] = None  # Fila cruda de YuNet (15 valores)
 
 
 class FacePoseValidator:
-    def __init__(self, min_confidence: float = 0.80):
+    def __init__(self, min_confidence: float = 0.75):
         self.min_confidence = min_confidence
         model_path = _ensure_yunet_model()
         self.detector = cv2.FaceDetectorYN.create(
@@ -59,34 +60,55 @@ class FacePoseValidator:
 
         if bbox[2] < 80 or bbox[3] < 80:
             return FacePoseResult(
-                is_valid=False, pose_name="muy_lejos", confidence=score, face_bbox=bbox
+                is_valid=False,
+                pose_name="muy_lejos",
+                confidence=score,
+                face_bbox=bbox,
+                face_landmarks=face,
             )
 
         # 1. Verificar centrado horizontal en la cámara
         offset_x = abs((x1 + bbox[2] / 2.0) - (w / 2.0)) / w
-        if offset_x > 0.18:
+        if offset_x > 0.22:
             return FacePoseResult(
-                is_valid=False, pose_name="fuera_de_centro", confidence=score, face_bbox=bbox
+                is_valid=False,
+                pose_name="fuera_de_centro",
+                confidence=score,
+                face_bbox=bbox,
+                face_landmarks=face,
             )
 
-        # 2. Verificar orientación frontal usando los landmarks (ojos y nariz)
-        # YuNet: ojo derecho (face[4]), ojo izquierdo (face[6]), nariz (face[8])
-        re_x, le_x, nose_x = face[4], face[6], face[8]
+        # 2. Clasificar orientación (3 poses: frente, izquierda, derecha) usando YuNet
+        re_x = float(face[4])
+        le_x = float(face[6])
+        nose_x = float(face[8])
+
         eye_dist = abs(le_x - re_x)
         if eye_dist < 1e-5:
             return FacePoseResult(
-                is_valid=False, pose_name="no_frontal", confidence=score, face_bbox=bbox
+                is_valid=False,
+                pose_name="no_frontal",
+                confidence=score,
+                face_bbox=bbox,
+                face_landmarks=face,
             )
 
         eyes_center_x = (re_x + le_x) / 2.0
-        yaw_ratio = abs(nose_x - eyes_center_x) / eye_dist
 
-        # Si la nariz está centrada entre ambos ojos, la persona mira de frente
-        if yaw_ratio > 0.22:
-            return FacePoseResult(
-                is_valid=False, pose_name="no_frontal", confidence=score, face_bbox=bbox
-            )
+        # Yaw con signo (en imagen espejada: negativo = izquierda, positivo = derecha)
+        signed_yaw = (nose_x - eyes_center_x) / eye_dist
+
+        if signed_yaw < -0.22:
+            pose_name = "izquierda"
+        elif signed_yaw > 0.22:
+            pose_name = "derecha"
+        else:
+            pose_name = "frente"
 
         return FacePoseResult(
-            is_valid=True, pose_name="frente", confidence=score, face_bbox=bbox
+            is_valid=True,
+            pose_name=pose_name,
+            confidence=score,
+            face_bbox=bbox,
+            face_landmarks=face,
         )

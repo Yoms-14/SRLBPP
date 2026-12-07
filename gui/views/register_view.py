@@ -10,32 +10,41 @@ from database_module import (
     RolUsuario,
     PoseFacial,
     obtener_proyectos,
+    obtener_usuarios,
     registrar_nuevo_usuario,
 )
+
+REQUIRED_STABLE_FRAMES = 8
 
 
 class RegisterView(ctk.CTkFrame):
     def __init__(self, parent, controller=None):
         super().__init__(parent, corner_radius=10)
         self.controller = controller
+        self._destroyed = False
 
         self.camera = CameraCapture()
-        self.validator = FacePoseValidator(min_confidence=0.75)
-        self.extractor = BiometricExtractor(model_name="Facenet512")
+        self.validator = (
+            controller.validator
+            if controller is not None and hasattr(controller, "validator")
+            else FacePoseValidator(min_confidence=0.75)
+        )
+        self.extractor = (
+            controller.extractor
+            if controller is not None and hasattr(controller, "extractor")
+            else BiometricExtractor(cosine_threshold=0.40)
+        )
 
         self.is_capturing = False
         self.is_saving = False
         self.after_id = None
-        self.captured_frames = {}
+        self.captured_frames = {}  # {PoseFacial: (frame_bgr, face_bbox, face_landmarks)}
         self.stable_frames_count = 0
-        self.last_detected_pose = None
 
         self.pose_sequence = [
             (PoseFacial.FRENTE, "1. Frente (mira al centro)"),
-            (PoseFacial.IZQUIERDA, "2. Izquierda (mueve rostro a la izq.)"),
-            (PoseFacial.DERECHA, "3. Derecha (mueve rostro a la der.)"),
-            (PoseFacial.ARRIBA, "4. Arriba (levanta un poco el rostro)"),
-            (PoseFacial.ABAJO, "5. Abajo (baja un poco el rostro)"),
+            (PoseFacial.IZQUIERDA, "2. Izquierda (gira rostro a la izq.)"),
+            (PoseFacial.DERECHA, "3. Derecha (gira rostro a la der.)"),
         ]
 
         self.grid_columnconfigure(0, weight=1)
@@ -56,9 +65,16 @@ class RegisterView(ctk.CTkFrame):
         cam_controls = ctk.CTkFrame(top_bar, fg_color="transparent")
         cam_controls.pack(side="right")
 
-        ctk.CTkLabel(cam_controls, text="Cámara / URL:", font=ctk.CTkFont(size=12)).pack(side="left", padx=(0, 5))
+        ctk.CTkLabel(cam_controls, text="Cámara / URL:", font=ctk.CTkFont(size=12)).pack(
+            side="left", padx=(0, 5)
+        )
         self.entry_cam_source = ctk.CTkEntry(cam_controls, width=230)
-        self.entry_cam_source.insert(0, str(DEFAULT_CAMERA_SOURCE))
+        initial_source = (
+            controller.camera_source
+            if controller is not None and hasattr(controller, "camera_source")
+            else str(DEFAULT_CAMERA_SOURCE)
+        )
+        self.entry_cam_source.insert(0, initial_source)
         self.entry_cam_source.pack(side="left", padx=5)
 
         # --- COLUMNA IZQUIERDA: FORMULARIO ---
@@ -76,7 +92,9 @@ class RegisterView(ctk.CTkFrame):
         self.entry_name.pack(anchor="w", padx=20, pady=(0, 10))
 
         self.lbl_role = ctk.CTkLabel(
-            self.form_frame, text="Rol en el Laboratorio:", font=ctk.CTkFont(size=14, weight="bold")
+            self.form_frame,
+            text="Rol en el Laboratorio:",
+            font=ctk.CTkFont(size=14, weight="bold"),
         )
         self.lbl_role.pack(anchor="w", padx=20, pady=(5, 5))
 
@@ -101,9 +119,11 @@ class RegisterView(ctk.CTkFrame):
         self.combo_project.set("Sin asignar")
         self.combo_project.pack(anchor="w", padx=20, pady=(0, 10))
 
-        # --- ESTADO DE CAPTURA DE LOS 5 ÁNGULOS ---
+        # --- ESTADO DE CAPTURA DE LOS 3 ÁNGULOS ---
         self.lbl_angles = ctk.CTkLabel(
-            self.form_frame, text="Progreso de Captura Facial:", font=ctk.CTkFont(size=14, weight="bold")
+            self.form_frame,
+            text="Progreso de Captura Facial:",
+            font=ctk.CTkFont(size=14, weight="bold"),
         )
         self.lbl_angles.pack(anchor="w", padx=20, pady=(8, 5))
 
@@ -158,20 +178,30 @@ class RegisterView(ctk.CTkFrame):
         if self.is_saving:
             return
 
-        name = self.entry_name.get().strip()
+        name = " ".join(self.entry_name.get().split())
         if not name:
             self.lbl_status.configure(
-                text="⚠️ Por favor ingrese el Nombre Completo antes de iniciar.", text_color="orange"
+                text="⚠️ Por favor ingrese el Nombre Completo antes de iniciar.",
+                text_color="orange",
+            )
+            return
+
+        usuarios_existentes = obtener_usuarios().get("usuarios", [])
+        if any(u["nombre_completo"].casefold() == name.casefold() for u in usuarios_existentes):
+            self.lbl_status.configure(
+                text=f"❌ El usuario '{name}' ya está registrado en el sistema.",
+                text_color="red",
             )
             return
 
         self.captured_frames.clear()
         self.stable_frames_count = 0
-        self.last_detected_pose = None
         for pose_enum, text in self.pose_sequence:
             self.angle_labels[pose_enum].configure(text=f"⏳ {text}", text_color="gray")
 
         source = self.entry_cam_source.get().strip()
+        if self.controller is not None:
+            self.controller.camera_source = source
         self.camera.set_source(source)
         if not self.camera.open():
             self.lbl_status.configure(
@@ -188,7 +218,7 @@ class RegisterView(ctk.CTkFrame):
         self._update_camera_loop()
 
     def _update_camera_loop(self):
-        if not self.is_capturing:
+        if not self.is_capturing or self._destroyed:
             return
 
         frame = self.camera.read_frame()
@@ -196,34 +226,50 @@ class RegisterView(ctk.CTkFrame):
             frame = cv2.flip(frame, 1)
             display_frame = frame.copy()
 
-            target_pose, target_desc = self._get_next_pending_pose()
+            target_pose, _ = self._get_next_pending_pose()
 
             if target_pose is not None:
                 result = self.validator.validate(frame)
-
-                color = (0, 255, 0) if (result.is_valid and result.pose_name == target_pose.value) else (0, 165, 255)
-                if result.bbox:
-                    x, y, w, h = result.bbox
-                    cv2.rectangle(display_frame, (x, y), (x + w, y + h), color, 2)
-
-                cv2.putText(
-                    display_frame,
-                    f"Objetivo: {target_pose.value.upper()} | Detectado: {result.pose_name}",
-                    (15, 30),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    0.65,
-                    color,
-                    2,
+                pose_matched = (
+                    result.is_valid
+                    and result.face_bbox is not None
+                    and result.pose_name == target_pose.value
                 )
 
-                if result.is_valid and result.pose_name == target_pose.value:
+                color = (0, 255, 0) if pose_matched else (0, 165, 255)
+                if result.face_bbox is not None:
+                    x, y, w, h = result.face_bbox
+                    cv2.rectangle(display_frame, (x, y), (x + w, y + h), color, 2)
+
+                if pose_matched:
                     self.stable_frames_count += 1
-                    if self.stable_frames_count >= 8:
-                        self.captured_frames[target_pose] = frame.copy()
+                    progress = f" ({self.stable_frames_count}/{REQUIRED_STABLE_FRAMES})"
+                    if self.stable_frames_count >= REQUIRED_STABLE_FRAMES:
+                        landmarks_copy = (
+                            result.face_landmarks.copy()
+                            if result.face_landmarks is not None
+                            else None
+                        )
+                        self.captured_frames[target_pose] = (
+                            frame.copy(),
+                            result.face_bbox,
+                            landmarks_copy,
+                        )
                         self.update_angle_status(target_pose, True)
                         self.stable_frames_count = 0
                 else:
                     self.stable_frames_count = 0
+                    progress = ""
+
+                cv2.putText(
+                    display_frame,
+                    f"Objetivo: {target_pose.value.upper()}{progress} | Actual: {result.pose_name}",
+                    (15, 30),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.62,
+                    color,
+                    2,
+                )
 
             rgb = cv2.cvtColor(display_frame, cv2.COLOR_BGR2RGB)
             img = Image.fromarray(rgb)
@@ -244,7 +290,7 @@ class RegisterView(ctk.CTkFrame):
 
         self.video_label.configure(
             image=None,
-            text="⏳ Procesando biometría facial (DeepFace)...\nPor favor espere unos segundos.",
+            text="⏳ Procesando biometría facial (SFace)...\nPor favor espere unos segundos.",
             text_color="#3B82F6",
         )
         self.video_label.image = None
@@ -265,17 +311,23 @@ class RegisterView(ctk.CTkFrame):
         self, nombre: str, rol: str, id_proyecto: str | None, frames_dict: dict
     ):
         vectores = {}
-        for pose_enum, frame_bgr in frames_dict.items():
-            emb = self.extractor.extract_embedding(frame_bgr)
+        for pose_enum, (frame_bgr, face_bbox, face_landmarks) in frames_dict.items():
+            emb = self.extractor.extract_embedding(
+                frame_bgr, face_bbox=face_bbox, face_landmarks=face_landmarks
+            )
             if emb is None:
-                self.after(
-                    0,
-                    self._on_register_complete,
-                    {
-                        "ok": False,
-                        "mensaje": f"No se pudo extraer el vector de la pose '{pose_enum.value}'. Intenta de nuevo con mejor iluminación.",
-                    },
-                )
+                if not self._destroyed:
+                    self.after(
+                        0,
+                        self._on_register_complete,
+                        {
+                            "ok": False,
+                            "mensaje": (
+                                f"No se pudo extraer el vector de la pose '{pose_enum.value}'. "
+                                "Intenta de nuevo con mejor iluminación."
+                            ),
+                        },
+                    )
                 return
             vectores[pose_enum] = emb
 
@@ -285,9 +337,12 @@ class RegisterView(ctk.CTkFrame):
             embeddings=vectores,
             id_proyecto=id_proyecto,
         )
-        self.after(0, self._on_register_complete, resultado)
+        if not self._destroyed:
+            self.after(0, self._on_register_complete, resultado)
 
     def _on_register_complete(self, resultado: dict):
+        if self._destroyed:
+            return
         self.is_saving = False
         self.btn_start_capture.configure(state="normal", text="Iniciar Captura Facial")
 
@@ -314,6 +369,7 @@ class RegisterView(ctk.CTkFrame):
                 lbl.configure(text=lbl.cget("text").replace("✅", "⏳"), text_color="gray")
 
     def destroy(self):
+        self._destroyed = True
         self.is_capturing = False
         if self.after_id:
             self.after_cancel(self.after_id)

@@ -1,3 +1,4 @@
+import threading
 import urllib.request
 from pathlib import Path
 from typing import Optional, List, Tuple
@@ -18,30 +19,42 @@ def _ensure_sface_model() -> str:
 
 
 class BiometricExtractor:
-    def __init__(self, cosine_threshold: float = 0.40):
+    def __init__(self, cosine_threshold: float = 0.55):
         model_path = _ensure_sface_model()
         self.recognizer = cv2.FaceRecognizerSF.create(model=model_path, config="")
-        # Umbral oficial de OpenCV SFace: >= 0.363 es la misma persona (0.40 es más seguro)
+        # Umbral oficial de OpenCV SFace con alignCrop: >= 0.363 es la misma persona (0.55+ diferencia hermanos)
         self.cosine_threshold = cosine_threshold
+        self._lock = threading.Lock()
 
     def extract_embedding(
-        self, frame: np.ndarray, face_bbox: Optional[Tuple[int, int, int, int]] = None
+        self,
+        frame: np.ndarray,
+        face_bbox: Optional[Tuple[int, int, int, int]] = None,
+        face_landmarks: Optional[np.ndarray] = None,
     ) -> Optional[List[float]]:
         """
-        Extrae un vector biométrico de 128 dimensiones del rostro recortado.
+        Extrae un vector biométrico de 128 dimensiones alineando el rostro con los 5 landmarks de YuNet.
         """
         try:
-            if face_bbox is not None:
-                x, y, w, h = face_bbox
-                face_roi = frame[y : y + h, x : x + w]
-            else:
-                face_roi = frame
+            with self._lock:
+                if face_landmarks is not None:
+                    # Alineación geométrica oficial de SFace (ojos, nariz y comisuras a 112x112)
+                    face_aligned = self.recognizer.alignCrop(frame, face_landmarks)
+                else:
+                    if face_bbox is not None:
+                        x, y, w, h = face_bbox
+                        if w <= 0 or h <= 0:
+                            return None
+                        face_roi = frame[y : y + h, x : x + w]
+                    else:
+                        face_roi = frame
 
-            if face_roi is None or face_roi.size == 0:
-                return None
+                    if face_roi is None or face_roi.size == 0:
+                        return None
+                    face_aligned = cv2.resize(face_roi, (112, 112))
 
-            face_resized = cv2.resize(face_roi, (112, 112))
-            feature = self.recognizer.feature(face_resized)  # Vector (1, 128)
+                feature = self.recognizer.feature(face_aligned)  # Vector (1, 128)
+
             vec = feature.flatten().astype(np.float32)
 
             norm = np.linalg.norm(vec)
@@ -60,5 +73,6 @@ class BiometricExtractor:
         """
         a = np.array(vec_a, dtype=np.float32).reshape(1, -1)
         b = np.array(vec_b, dtype=np.float32).reshape(1, -1)
-        score = float(self.recognizer.match(a, b, cv2.FaceRecognizerSF_FR_COSINE))
+        with self._lock:
+            score = float(self.recognizer.match(a, b, cv2.FaceRecognizerSF_FR_COSINE))
         return (score >= self.cosine_threshold), score

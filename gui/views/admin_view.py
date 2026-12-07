@@ -5,6 +5,8 @@ from sqlalchemy import select
 from database_module import (
     RolUsuario,
     asignar_proyecto_usuario,
+    crear_proyecto,
+    eliminar_proyecto,
     eliminar_usuario,
     obtener_proyectos,
     obtener_registros_del_dia,
@@ -82,7 +84,7 @@ class AdminView(ctk.CTkFrame):
             nav_tabs,
             text="⏱️ Reporte de Tiempos",
             command=self.load_reports_tab,
-            width=200,
+            width=190,
         )
         self.btn_reports.pack(side="left", padx=(0, 10))
 
@@ -90,7 +92,7 @@ class AdminView(ctk.CTkFrame):
             nav_tabs,
             text="📋 Bitácora Diaria",
             command=self.load_daily_tab,
-            width=180,
+            width=170,
             fg_color="#334155",
             hover_color="#1E293B",
         )
@@ -100,11 +102,21 @@ class AdminView(ctk.CTkFrame):
             nav_tabs,
             text="👥 Gestión de Usuarios",
             command=self.load_users_tab,
-            width=200,
+            width=190,
             fg_color="#334155",
             hover_color="#1E293B",
         )
-        self.btn_users.pack(side="left")
+        self.btn_users.pack(side="left", padx=(0, 10))
+
+        self.btn_projects = ctk.CTkButton(
+            nav_tabs,
+            text="📂 Proyectos",
+            command=self.load_projects_tab,
+            width=160,
+            fg_color="#334155",
+            hover_color="#1E293B",
+        )
+        self.btn_projects.pack(side="left")
 
         self.sub_content = ctk.CTkFrame(self.content_container, fg_color="transparent")
         self.sub_content.grid(row=1, column=0, sticky="nsew")
@@ -114,7 +126,7 @@ class AdminView(ctk.CTkFrame):
         self.load_reports_tab()
 
     def _highlight_tab(self, active_btn):
-        for btn in (self.btn_reports, self.btn_daily, self.btn_users):
+        for btn in (self.btn_reports, self.btn_daily, self.btn_users, self.btn_projects):
             btn.configure(fg_color="#1f538d" if btn is active_btn else "#334155")
 
     # -----------------------------------------------------------------------
@@ -384,3 +396,142 @@ class AdminView(ctk.CTkFrame):
             self.populate_users_table()
         else:
             self.lbl_users_status.configure(text=f"❌ {res['mensaje']}", text_color="red")
+
+    # -----------------------------------------------------------------------
+    # Pestaña 4: Gestión de Proyectos (Crear y Eliminar)
+    # -----------------------------------------------------------------------
+    def load_projects_tab(self):
+        for widget in self.sub_content.winfo_children():
+            widget.destroy()
+
+        self._highlight_tab(self.btn_projects)
+
+        frame = ctk.CTkFrame(self.sub_content, fg_color="transparent")
+        frame.pack(fill="both", expand=True)
+        frame.grid_rowconfigure(1, weight=1)
+        frame.grid_columnconfigure(0, weight=1)
+
+        form_bar = ctk.CTkFrame(frame, corner_radius=8)
+        form_bar.grid(row=0, column=0, sticky="ew", pady=(0, 10))
+
+        ctk.CTkLabel(
+            form_bar,
+            text="Nuevo Proyecto:",
+            font=ctk.CTkFont(size=13, weight="bold"),
+        ).pack(side="left", padx=(15, 8), pady=12)
+
+        self.entry_proj_name = ctk.CTkEntry(
+            form_bar,
+            placeholder_text="Ej. Monitoreo de Agua Jalisco",
+            width=320,
+        )
+        self.entry_proj_name.pack(side="left", padx=5, pady=12)
+        self.entry_proj_name.bind("<Return>", lambda _: self.create_project_action())
+
+        btn_create = ctk.CTkButton(
+            form_bar,
+            text="➕ Crear Proyecto",
+            command=self.create_project_action,
+            fg_color="#15803d",
+            hover_color="#166534",
+            width=150,
+        )
+        btn_create.pack(side="left", padx=(10, 15), pady=12)
+
+        self.lbl_projects_status = ctk.CTkLabel(
+            form_bar,
+            text="",
+            font=ctk.CTkFont(size=12, weight="bold"),
+        )
+        self.lbl_projects_status.pack(side="left", padx=5)
+
+        self.scroll_projects = ctk.CTkScrollableFrame(
+            frame, fg_color="#1E293B", corner_radius=8
+        )
+        self.scroll_projects.grid(row=1, column=0, sticky="nsew", pady=5)
+
+        self.populate_projects_table()
+
+    def create_project_action(self):
+        nombre = self.entry_proj_name.get().strip()
+        if not nombre:
+            self.lbl_projects_status.configure(
+                text="⚠️ Escribe el nombre del proyecto.", text_color="orange"
+            )
+            return
+
+        res = crear_proyecto(nombre)
+        if res["ok"]:
+            self.lbl_projects_status.configure(
+                text=f"✅ {res['mensaje']}", text_color="#2fa572"
+            )
+            self.entry_proj_name.delete(0, "end")
+            self.populate_projects_table()
+        else:
+            self.lbl_projects_status.configure(
+                text=f"❌ {res['mensaje']}", text_color="red"
+            )
+
+    def delete_project_action(self, id_proyecto: str):
+        res = eliminar_proyecto(id_proyecto)
+        if res["ok"]:
+            self.lbl_projects_status.configure(
+                text=f"✅ {res['mensaje']}", text_color="#2fa572"
+            )
+            self.populate_projects_table()
+        else:
+            self.lbl_projects_status.configure(
+                text=f"❌ {res['mensaje']}", text_color="red"
+            )
+
+    def populate_projects_table(self):
+        for widget in self.scroll_projects.winfo_children():
+            widget.destroy()
+
+        header_box = ctk.CTkFrame(self.scroll_projects, fg_color="#334155")
+        header_box.pack(fill="x", pady=2)
+        ctk.CTkLabel(
+            header_box,
+            text="Nombre del Proyecto",
+            font=ctk.CTkFont(weight="bold"),
+            width=450,
+            anchor="w",
+        ).pack(side="left", padx=12)
+        ctk.CTkLabel(
+            header_box,
+            text="Acciones",
+            font=ctk.CTkFont(weight="bold"),
+            width=120,
+            anchor="center",
+        ).pack(side="right", padx=12)
+
+        res = obtener_proyectos()
+        proyectos = res.get("proyectos", [])
+
+        if not proyectos:
+            ctk.CTkLabel(
+                self.scroll_projects,
+                text="Aún no hay proyectos registrados.",
+                text_color="gray",
+            ).pack(pady=20)
+            return
+
+        for proj in proyectos:
+            row = ctk.CTkFrame(self.scroll_projects, fg_color="#0F172A", corner_radius=6)
+            row.pack(fill="x", pady=4, padx=4)
+
+            ctk.CTkLabel(
+                row,
+                text=f"📂 {proj['nombre']}",
+                font=ctk.CTkFont(size=13, weight="bold"),
+                anchor="w",
+            ).pack(side="left", padx=12, pady=8)
+
+            ctk.CTkButton(
+                row,
+                text="Eliminar",
+                fg_color="#B91C1C",
+                hover_color="#991B1B",
+                width=95,
+                command=lambda pid=proj["id"]: self.delete_project_action(pid),
+            ).pack(side="right", padx=12, pady=6)

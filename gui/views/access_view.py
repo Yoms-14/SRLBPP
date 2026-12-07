@@ -1,4 +1,5 @@
 import threading
+import time
 import customtkinter as ctk
 import cv2
 from PIL import Image
@@ -8,26 +9,43 @@ from src.vision.pose_validator import FacePoseValidator
 from src.vision.biometric_extractor import BiometricExtractor
 from database_module import TipoAcceso, registrar_acceso, obtener_registros_del_dia
 
+SCAN_TIMEOUT_SECONDS = 15.0
+
 
 class AccessView(ctk.CTkFrame):
     def __init__(self, parent, controller=None):
         super().__init__(parent, corner_radius=10)
         self.controller = controller
+        self._destroyed = False
 
         self.camera = CameraCapture()
-        self.validator = FacePoseValidator(min_confidence=0.70)
-        self.extractor = BiometricExtractor(model_name="Facenet512")
+        self.validator = (
+            controller.validator
+            if controller is not None and hasattr(controller, "validator")
+            else FacePoseValidator(min_confidence=0.75)
+        )
+        self.extractor = (
+            controller.extractor
+            if controller is not None and hasattr(controller, "extractor")
+            else BiometricExtractor(cosine_threshold=0.55)
+        )
 
         self.after_id = None
-        self.is_processing = False
-        self.latest_frame = None
-        self.face_detected = False
+        self.is_scanning = False
+        self.is_verifying = False
+        self.pending_access_type = None
+        self.scan_deadline = 0.0
+        self._blank_image = ctk.CTkImage(
+            light_image=Image.new("RGBA", (1, 1), (0, 0, 0, 0)),
+            dark_image=Image.new("RGBA", (1, 1), (0, 0, 0, 0)),
+            size=(1, 1),
+        )
 
         self.grid_columnconfigure(0, weight=3)
         self.grid_columnconfigure(1, weight=2)
         self.grid_rowconfigure(1, weight=1)
 
-        # --- TÍTULO Y BARRA DE CONEXIÓN DE CÁMARA ---
+        # --- TÍTULO Y BARRA DE CONFIGURACIÓN DE CÁMARA ---
         top_bar = ctk.CTkFrame(self, fg_color="transparent")
         top_bar.grid(row=0, column=0, columnspan=2, padx=20, pady=(15, 5), sticky="ew")
 
@@ -41,15 +59,22 @@ class AccessView(ctk.CTkFrame):
         cam_controls = ctk.CTkFrame(top_bar, fg_color="transparent")
         cam_controls.pack(side="right")
 
-        ctk.CTkLabel(cam_controls, text="Cámara / URL:", font=ctk.CTkFont(size=12)).pack(side="left", padx=(0, 5))
+        ctk.CTkLabel(cam_controls, text="Cámara / URL:", font=ctk.CTkFont(size=12)).pack(
+            side="left", padx=(0, 5)
+        )
         self.entry_cam_source = ctk.CTkEntry(cam_controls, width=230)
-        self.entry_cam_source.insert(0, str(DEFAULT_CAMERA_SOURCE))
+        initial_source = (
+            controller.camera_source
+            if controller is not None and hasattr(controller, "camera_source")
+            else str(DEFAULT_CAMERA_SOURCE)
+        )
+        self.entry_cam_source.insert(0, initial_source)
         self.entry_cam_source.pack(side="left", padx=5)
 
-        self.btn_connect_cam = ctk.CTkButton(
-            cam_controls, text="Conectar", width=85, command=self.reconnect_camera
+        self.btn_save_cam = ctk.CTkButton(
+            cam_controls, text="Guardar", width=85, command=self.save_camera_source
         )
-        self.btn_connect_cam.pack(side="left", padx=(5, 0))
+        self.btn_save_cam.pack(side="left", padx=(5, 0))
 
         # ==========================================
         # COLUMNA IZQUIERDA: CÁMARA Y BOTONES
@@ -66,13 +91,14 @@ class AccessView(ctk.CTkFrame):
 
         self.video_label = ctk.CTkLabel(
             self.camera_frame,
-            text="Conectando cámara...",
+            image=self._blank_image,
+            text="[ Cámara apagada ]\n\nPresiona 'Registrar ENTRADA' o 'Registrar SALIDA'\npara encender la cámara y escanear tu rostro.",
             font=ctk.CTkFont(size=14),
             text_color="gray",
         )
         self.video_label.grid(row=0, column=0, sticky="nsew")
 
-        # Controles de Entrada / Salida
+        # Controles de Entrada / Salida / Cancelar
         controls_frame = ctk.CTkFrame(left_panel, fg_color="transparent")
         controls_frame.grid(row=1, column=0, pady=(12, 5), sticky="ew")
         controls_frame.grid_columnconfigure((0, 1), weight=1)
@@ -84,9 +110,9 @@ class AccessView(ctk.CTkFrame):
             font=ctk.CTkFont(size=15, weight="bold"),
             fg_color="#15803d",
             hover_color="#166534",
-            command=lambda: self.trigger_access(TipoAcceso.ENTRADA),
+            command=lambda: self.start_access_scan(TipoAcceso.ENTRADA),
         )
-        self.btn_entrada.grid(row=0, column=0, padx=(0, 8), sticky="ew")
+        self.btn_entrada.grid(row=0, column=0, padx=(0, 6), sticky="ew")
 
         self.btn_salida = ctk.CTkButton(
             controls_frame,
@@ -95,13 +121,24 @@ class AccessView(ctk.CTkFrame):
             font=ctk.CTkFont(size=15, weight="bold"),
             fg_color="#c2410c",
             hover_color="#9a3412",
-            command=lambda: self.trigger_access(TipoAcceso.SALIDA),
+            command=lambda: self.start_access_scan(TipoAcceso.SALIDA),
         )
-        self.btn_salida.grid(row=0, column=1, padx=(8, 0), sticky="ew")
+        self.btn_salida.grid(row=0, column=1, padx=(6, 0), sticky="ew")
+
+        self.btn_cancel = ctk.CTkButton(
+            controls_frame,
+            text="✖ Cancelar",
+            height=45,
+            width=100,
+            font=ctk.CTkFont(size=13, weight="bold"),
+            fg_color="#475569",
+            hover_color="#334155",
+            command=self.cancel_access_scan,
+        )
 
         self.lbl_feedback = ctk.CTkLabel(
             left_panel,
-            text="Colócate frente a la cámara y presiona Entrada o Salida.",
+            text="Presiona Entrada o Salida para iniciar el reconocimiento.",
             font=ctk.CTkFont(size=14, weight="bold"),
             wraplength=520,
         )
@@ -125,44 +162,133 @@ class AccessView(ctk.CTkFrame):
         self.scroll_logs.grid(row=1, column=0, padx=15, pady=(0, 15), sticky="nsew")
 
         self.refresh_daily_logs()
-        self.reconnect_camera()
-        self.update_video_feed()
 
-    def reconnect_camera(self):
+    def save_camera_source(self):
         source = self.entry_cam_source.get().strip()
+        if self.controller is not None:
+            self.controller.camera_source = source
+        self.lbl_feedback.configure(
+            text=f"✅ Fuente de cámara guardada: {source}", text_color="#3B82F6"
+        )
+
+    def _set_idle_camera_view(self, message: str | None = None, color: str = "gray"):
+        texto = message or (
+            "[ Cámara apagada ]\n\n"
+            "Presiona 'Registrar ENTRADA' o 'Registrar SALIDA'\n"
+            "para encender la cámara y escanear tu rostro."
+        )
+        self.video_label.configure(image=self._blank_image, text=texto, text_color=color)
+        self.video_label.image = self._blank_image
+
+    def _stop_scanning(self, idle_message: str | None = None, idle_color: str = "gray"):
+        self.is_scanning = False
+        self.is_verifying = False
+        self.pending_access_type = None
+        if self.after_id:
+            self.after_cancel(self.after_id)
+            self.after_id = None
+        self.camera.release()
+
+        self.btn_cancel.grid_forget()
+        self.btn_entrada.configure(state="normal")
+        self.btn_salida.configure(state="normal")
+        self._set_idle_camera_view(idle_message, idle_color)
+
+    def cancel_access_scan(self):
+        if not self.is_scanning:
+            return
+        self._stop_scanning()
+        self.lbl_feedback.configure(text="Escaneo cancelado.", text_color="gray")
+
+    def start_access_scan(self, tipo_acceso: TipoAcceso):
+        if self.is_scanning:
+            return
+
+        source = self.entry_cam_source.get().strip()
+        if self.controller is not None:
+            self.controller.camera_source = source
+
+        self.btn_entrada.configure(state="disabled")
+        self.btn_salida.configure(state="disabled")
+        self._set_idle_camera_view("⏳ Encendiendo cámara...", "#3B82F6")
+        self.lbl_feedback.configure(
+            text=f"⏳ Iniciando cámara para registrar {tipo_acceso.value}...",
+            text_color="#3B82F6",
+        )
+        self.update_idletasks()
+
         self.camera.set_source(source)
-        if self.camera.open():
-            self.video_label.configure(text="")
-        else:
-            self.video_label.configure(
-                image=None,
-                text=f"❌ No se pudo conectar a:\n{source}\n\nVerifica la IP de DroidCam o prueba con 0 o 1.",
+        if not self.camera.open():
+            self.btn_entrada.configure(state="normal")
+            self.btn_salida.configure(state="normal")
+            self._set_idle_camera_view(
+                f"❌ No se pudo conectar a:\n{source}\n\nVerifica la IP de DroidCam o prueba con 0 o 1.",
+                "orange",
+            )
+            self.lbl_feedback.configure(
+                text="❌ Error de conexión con la cámara.", text_color="red"
+            )
+            return
+
+        self.pending_access_type = tipo_acceso
+        self.is_scanning = True
+        self.is_verifying = False
+        self.scan_deadline = time.time() + SCAN_TIMEOUT_SECONDS
+        self.btn_cancel.grid(row=0, column=2, padx=(6, 0), sticky="ew")
+        self.lbl_feedback.configure(
+            text=f"📷 Escaneando rostro para {tipo_acceso.value}... Mira de frente a la cámara.",
+            text_color="#3B82F6",
+        )
+        self._scan_video_loop()
+
+    def _scan_video_loop(self):
+        if not self.is_scanning or self._destroyed:
+            return
+
+        restante = self.scan_deadline - time.time()
+        if restante <= 0:
+            self._stop_scanning()
+            self.lbl_feedback.configure(
+                text="⌛ Tiempo de espera agotado sin detectar un rostro compatible.",
                 text_color="orange",
             )
-            self.video_label.image = None
+            return
 
-    def update_video_feed(self):
         frame = self.camera.read_frame()
         if frame is not None:
             frame = cv2.flip(frame, 1)
-            self.latest_frame = frame.copy()
             display_frame = frame.copy()
 
             result = self.validator.validate(frame)
-            self.face_detected = result.bbox is not None
 
-            if result.bbox:
-                x, y, w, h = result.bbox
-                cv2.rectangle(display_frame, (x, y), (x + w, y + h), (0, 255, 0), 2)
+            if result.face_bbox is not None:
+                x, y, w, h = result.face_bbox
+                color = (0, 255, 0) if result.is_valid else (0, 165, 255)
+                label_txt = (
+                    "Analizando identidad..."
+                    if result.is_valid
+                    else f"Ajusta posicion ({result.pose_name})"
+                )
+                cv2.rectangle(display_frame, (x, y), (x + w, y + h), color, 2)
                 cv2.putText(
                     display_frame,
-                    "Rostro detectado",
+                    label_txt,
                     (x, max(20, y - 10)),
                     cv2.FONT_HERSHEY_SIMPLEX,
                     0.6,
-                    (0, 255, 0),
+                    color,
                     2,
                 )
+
+            cv2.putText(
+                display_frame,
+                f"Escaneando {self.pending_access_type.value} ({int(restante)}s)",
+                (15, 30),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.65,
+                (255, 255, 255),
+                2,
+            )
 
             cv2image = cv2.cvtColor(display_frame, cv2.COLOR_BGR2RGB)
             img = Image.fromarray(cv2image)
@@ -171,56 +297,67 @@ class AccessView(ctk.CTkFrame):
             self.video_label.configure(image=imgtk, text="")
             self.video_label.image = imgtk
 
-        self.after_id = self.after(20, self.update_video_feed)
+            if result.is_valid and result.face_bbox is not None and not self.is_verifying:
+                self.is_verifying = True
+                frame_snapshot = frame.copy()
+                bbox_snapshot = result.face_bbox
+                landmarks_snapshot = (
+                    result.face_landmarks.copy()
+                    if result.face_landmarks is not None
+                    else None
+                )
+                tipo_snapshot = self.pending_access_type
+                threading.Thread(
+                    target=self._worker_verify_and_log,
+                    args=(frame_snapshot, bbox_snapshot, landmarks_snapshot, tipo_snapshot),
+                    daemon=True,
+                ).start()
 
-    def trigger_access(self, tipo_acceso: TipoAcceso):
-        if self.is_processing:
-            return
+        self.after_id = self.after(25, self._scan_video_loop)
 
-        if self.latest_frame is None or not self.face_detected:
-            self.lbl_feedback.configure(
-                text="⚠️ No se detecta ningún rostro frente a la cámara.",
-                text_color="orange",
-            )
-            return
-
-        self.is_processing = True
-        self.btn_entrada.configure(state="disabled")
-        self.btn_salida.configure(state="disabled")
-        self.lbl_feedback.configure(
-            text="⏳ Verificando identidad facial...", text_color="#3B82F6"
+    def _worker_verify_and_log(
+        self, frame_bgr, face_bbox, face_landmarks, tipo_acceso: TipoAcceso
+    ):
+        embedding = self.extractor.extract_embedding(
+            frame_bgr, face_bbox=face_bbox, face_landmarks=face_landmarks
         )
-
-        frame_snapshot = self.latest_frame.copy()
-        threading.Thread(
-            target=self._worker_verify_and_log,
-            args=(frame_snapshot, tipo_acceso),
-            daemon=True,
-        ).start()
-
-    def _worker_verify_and_log(self, frame_bgr, tipo_acceso: TipoAcceso):
-        embedding = self.extractor.extract_embedding(frame_bgr)
         if embedding is None:
-            self.after(
-                0,
-                self._on_access_result,
-                {"ok": False, "mensaje": "No se pudo procesar el rostro. Intenta de nuevo."},
-            )
+            if not self._destroyed:
+                self.after(0, self._on_verify_step_result, {"codigo": "RETRY"})
             return
 
         resultado = registrar_acceso(embedding=embedding, tipo_acceso=tipo_acceso)
-        self.after(0, self._on_access_result, resultado)
+        if not self._destroyed:
+            self.after(0, self._on_verify_step_result, resultado)
 
-    def _on_access_result(self, resultado: dict):
-        self.is_processing = False
-        self.btn_entrada.configure(state="normal")
-        self.btn_salida.configure(state="normal")
+    def _on_verify_step_result(self, resultado: dict):
+        if self._destroyed or not self.is_scanning:
+            return
+
+        self.is_verifying = False
 
         if resultado.get("ok"):
+            self._stop_scanning(
+                idle_message=f"✅ {resultado['mensaje']}\n\n[ Cámara apagada ]",
+                idle_color="#2fa572",
+            )
             self.lbl_feedback.configure(text=f"✅ {resultado['mensaje']}", text_color="#2fa572")
             self.refresh_daily_logs()
+            return
+
+        codigo = resultado.get("codigo", "")
+        if codigo in ("ROSTRO_NO_RECONOCIDO", "RETRY"):
+            # Sigue escaneando automáticamente hasta que detecte un rostro compatible
+            sim = resultado.get("similitud")
+            detalle_sim = f" (similitud: {sim:.2f})" if isinstance(sim, (int, float)) else ""
+            self.lbl_feedback.configure(
+                text=f"🔍 Buscando rostro compatible{detalle_sim}... Mira de frente a la cámara.",
+                text_color="#3B82F6",
+            )
         else:
-            self.lbl_feedback.configure(text=f"❌ {resultado['mensaje']}", text_color="red")
+            # Error de negocio (ej. Entrada/Salida duplicada o Salida sin Entrada): detener escaneo
+            self._stop_scanning()
+            self.lbl_feedback.configure(text=f"❌ {resultado.get('mensaje', 'Error')}", text_color="red")
 
     def refresh_daily_logs(self):
         for widget in self.scroll_logs.winfo_children():
@@ -254,6 +391,8 @@ class AccessView(ctk.CTkFrame):
             ).pack(anchor="w", padx=10, pady=(0, 6))
 
     def destroy(self):
+        self._destroyed = True
+        self.is_scanning = False
         if self.after_id:
             self.after_cancel(self.after_id)
         self.camera.release()

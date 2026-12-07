@@ -1,3 +1,4 @@
+import time
 import cv2
 from typing import Optional, Union
 
@@ -18,24 +19,62 @@ class CameraCapture:
         else:
             self.camera_source = texto
 
+    def _try_open_capture(self, source: Union[int, str], backend: Optional[int] = None) -> bool:
+        """Intenta abrir una fuente con un backend específico y valida con lecturas iniciales."""
+        self.release()
+        try:
+            if backend is not None:
+                self.cap = cv2.VideoCapture(source, backend)
+            else:
+                self.cap = cv2.VideoCapture(source)
+        except Exception as exc:
+            print(f"[CameraCapture] Excepción con backend {backend}: {exc}")
+            self.release()
+            return False
+
+        if self.cap is None or not self.cap.isOpened():
+            self.release()
+            return False
+
+        # Reducir búfer interno para evitar retraso en video en vivo
+        try:
+            self.cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+        except Exception:
+            pass
+
+        # Lecturas de calentamiento: los flujos MJPEG de DroidCam suelen tardar 1-3 intentos
+        for _ in range(5):
+            ok, frame = self.cap.read()
+            if ok and frame is not None and frame.size > 0:
+                return True
+            time.sleep(0.08)
+
+        self.release()
+        return False
+
     def open(self) -> bool:
         self.release()
         print(f"[CameraCapture] Intentando abrir fuente: {self.camera_source}")
 
         if isinstance(self.camera_source, int):
-            self.cap = cv2.VideoCapture(self.camera_source, cv2.CAP_MSMF)
-            if not self.cap.isOpened():
-                self.cap = cv2.VideoCapture(self.camera_source)
+            # Probar DSHOW (ideal para cámaras virtuales como DroidCam), MSMF y backend por defecto
+            backends = [cv2.CAP_DSHOW, cv2.CAP_MSMF, None]
+            for backend in backends:
+                if self._try_open_capture(self.camera_source, backend):
+                    print(f"[CameraCapture] Conectado a índice {self.camera_source} (backend={backend})")
+                    return True
         else:
-            # Flujo MJPEG / HTTP (DroidCam o IP Webcam)
-            self.cap = cv2.VideoCapture(self.camera_source)
+            # En Windows, OpenCV suele fallar con streams HTTP MJPEG si usa MSMF; FFMPEG los abre directo
+            urls_a_probar = [self.camera_source]
+            if self.camera_source.endswith("/video"):
+                base = self.camera_source[: -len("/video")]
+                urls_a_probar.append(f"{base}/mjpegfeed?640x480")
 
-        if self.cap is not None and self.cap.isOpened():
-            ok, frame = self.cap.read()
-            if ok and frame is not None:
-                print(f"[CameraCapture] Conectado con éxito a: {self.camera_source}")
-                return True
-            self.release()
+            for url in urls_a_probar:
+                for backend in (cv2.CAP_FFMPEG, None):
+                    if self._try_open_capture(url, backend):
+                        print(f"[CameraCapture] Conectado con éxito a: {url} (backend={backend})")
+                        return True
 
         print(f"[CameraCapture] Falló la conexión con: {self.camera_source}")
         return False
@@ -44,13 +83,16 @@ class CameraCapture:
         if self.cap is None or not self.cap.isOpened():
             return None
         ok, frame = self.cap.read()
-        if not ok:
+        if not ok or frame is None:
             return None
         return frame
 
     def release(self):
         if self.cap is not None:
-            self.cap.release()
+            try:
+                self.cap.release()
+            except Exception:
+                pass
             self.cap = None
 
     def __enter__(self):
